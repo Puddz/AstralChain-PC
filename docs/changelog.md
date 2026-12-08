@@ -2,6 +2,20 @@
 
 Fixes marked *not yet confirmed* were tested in scripted runs, but not yet confirmed in play.
 
+**2026-12-08**
+
+- **Low latency mode: NVIDIA Reflex and AMD Anti-Lag 2** (issue #58; experimental, off by default, *not yet confirmed
+  in play*): a new setting in the launcher (next to *Presentation mode*) and the in-game menu (F1, applies at once):
+  Off, On, On + boost. With it on, the game no longer runs frames ahead of the GPU: after each frame it waits until
+  the driver says the GPU is nearly free, so what you press is read later and shown sooner. It uses whichever the
+  driver offers (Vulkan's `VK_NV_low_latency2` or `VK_AMD_anti_lag`); on other GPUs the setting does nothing. Boost
+  (NVIDIA) also keeps the GPU's clocks up. The detailed frame rate display shows a *Low latency* line (with NVIDIA,
+  the time from a frame's start to the GPU finishing it). Where it helps: when the GPU is the limit. Checked on an
+  RTX 4090 on the street route after the opening helicopter, at 1600x900 and at 3840x2160 with high ambient
+  occlusion, 8x shadows and an uncapped frame rate: no errors, the same frame rate on and off, and the same latency
+  (about 30-45 ms from a frame's start to the GPU done) because that GPU was never the limit there, even at 4K. Not
+  yet tried on a GPU-limited PC, and AMD Anti-Lag 2 is untested (no AMD card here).
+
 **2026-11-23**
 
 - **Reflections on wet roads showing an old place** (issue #52; *not yet confirmed in play*): the game keeps a

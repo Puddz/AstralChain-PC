@@ -114,6 +114,10 @@ NVN(nvnQueueGetTotalCommandMemoryUsed) { RET(0); }
 NVN(nvnQueueGetTotalControlMemoryUsed) { RET(0); }
 NVN(nvnQueueGetTotalComputeMemoryUsed) { RET(0); }
 NVN(nvnQueueResetMemoryUsageCounts) { (void)c; }
+// low latency (device.c, issue #58)
+uint64_t vk_latency_frame(void);
+void vk_latency_present_id(uint64_t id);
+void vk_latency_sleep(void);
 // ================================================================== asynchronous submission (AC_ASYNC_SUBMIT=1)
 // The game's render thread recorded a frame and then translated and submitted it (backend_execute) itself: in busy
 // scenes (the street after the opening helicopter, ~3000 draws a frame) that was about half of its frame time, and
@@ -125,7 +129,7 @@ NVN(nvnQueueResetMemoryUsageCounts) { (void)c; }
 // destruction, pools and QueueFinish see the backend as before. A fence wait whose fence job has not run yet waits
 // for it. At most one present is queued ahead of the worker.
 enum { AJ_EXEC, AJ_FENCE, AJ_PRESENT, AQ_SIZE = 1024 };
-typedef struct { int kind; uint64_t handle; NvnSync *sync; NvnTexture *tex; int crop[4]; } AsyncJob;
+typedef struct { int kind; uint64_t handle; NvnSync *sync; NvnTexture *tex; int crop[4]; uint64_t frame; } AsyncJob;
 static AsyncJob aq[AQ_SIZE];
 static uint64_t aq_head, aq_tail;  // jobs done (the worker advances aq_head after running one), jobs queued
 static int aq_presents;            // presents queued and not yet run
@@ -156,7 +160,7 @@ static void *aq_worker(void *arg) {
             renderer_submit();
             j.sync->seq = renderer_fence_seq();
         }
-        else { backend_present_crop(j.crop); backend_present(j.tex); }
+        else { backend_present_crop(j.crop); vk_latency_present_id(j.frame); backend_present(j.tex); }
         pthread_mutex_lock(&aq_lock);
         aq_head++;
         if (j.kind == AJ_PRESENT) aq_presents--;
@@ -847,11 +851,12 @@ NVN(nvnQueuePresentTexture) {
     int i = (int)A(2);
     if (i >= 0 && i < w->num) {
         if (aq_on > 0) {
-            AsyncJob j = {.kind = AJ_PRESENT, .tex = HOST(NvnTexture, w->textures[i])};
+            AsyncJob j = {.kind = AJ_PRESENT, .tex = HOST(NvnTexture, w->textures[i]), .frame = vk_latency_frame()};
             memcpy(j.crop, w->crop, sizeof j.crop);
             aq_push(j);
         } else {
             backend_present_crop(w->crop);  // (handheld mode: a 1280x720 crop of the 1600x900 window textures)
+            vk_latency_present_id(vk_latency_frame());
             backend_present(HOST(NvnTexture, w->textures[i]));
         }
     }
@@ -859,6 +864,9 @@ NVN(nvnQueuePresentTexture) {
     // `interval` refreshes; the runtime parks the presenting guest thread until that vsync (nvn_hle.h).
     extern void nvn_present_pace(int interval);
     nvn_present_pace(w->interval);
+    // Low latency (AC_LOW_LATENCY, issue #58): NVIDIA Reflex / AMD Anti-Lag 2 hold the next frame's start until the
+    // GPU is about to be ready for it (device.c).
+    vk_latency_sleep();
 }
 
 // ================================================================== small state objects
