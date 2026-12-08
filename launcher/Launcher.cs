@@ -15,6 +15,15 @@ using System.Text.RegularExpressions;
 using System.Threading;
 using System.Windows.Forms;
 
+// (the exe's version information, shown in its Properties: an exe with none looks unusual to some virus scanners)
+[assembly: System.Reflection.AssemblyTitle("Astral Chain PC Launcher")]
+[assembly: System.Reflection.AssemblyDescription("Astral Chain PC Launcher: installs and starts the Astral Chain PC port from your own game dump")]
+[assembly: System.Reflection.AssemblyProduct("Astral Chain PC")]
+[assembly: System.Reflection.AssemblyCompany("Puddz (github.com/Puddz/AstralChain-PC)")]
+[assembly: System.Reflection.AssemblyCopyright("Open source: github.com/Puddz/AstralChain-PC")]
+[assembly: System.Reflection.AssemblyVersion("1.0.0.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.0.0.0")]
+
 namespace AstralChainLauncher
 {
     static class Program
