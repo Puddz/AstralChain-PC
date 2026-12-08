@@ -475,7 +475,8 @@ namespace AstralChainLauncher
             StartPosition = FormStartPosition.CenterScreen;
             ClientSize = new Size(1120, 630);
             DoubleBuffered = true;
-            try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
+            var icon = Theme.LoadIcon();  // (from launcher\icon.ico: not in the exe, see Theme.ArtNames)
+            if (icon != null) Icon = icon;
 
             stateLabel = new Label { Text = "Checking...", AutoSize = false, Location = new Point(52, 150),
                 Size = new Size(560, 22), ForeColor = Theme.Dim, BackColor = Color.Transparent };
@@ -1228,20 +1229,30 @@ namespace AstralChainLauncher
         public static readonly Color Dim = Color.FromArgb(150, 162, 190);
         public static readonly Color Night = Color.FromArgb(8, 10, 20);
 
-        // The backgrounds embedded in the exe (launcher/art/*.jpg), in file name order
+        // The backgrounds (launcherrt\*.jpg next to the exe), in file name order, as "art/<file name>". They are
+        // not embedded: an exe this small with megabytes of pictures (or an icon) in it is taken for a dropper by
+        // some machine-learning virus scanners (7 of 69 on VirusTotal; 1 without them).
+        public static string Folder { get { return Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "launcher"); } }
+
         public static string[] ArtNames()
         {
-            return typeof(Theme).Assembly.GetManifestResourceNames().Where(n => n.StartsWith("art/")).OrderBy(n => n)
-                .ToArray();
+            try
+            {
+                return Directory.GetFiles(Path.Combine(Folder, "art"), "*.jpg").Select(f => "art/" + Path.GetFileName(f))
+                    .OrderBy(n => n, StringComparer.OrdinalIgnoreCase).ToArray();
+            }
+            catch { return new string[0]; }
         }
 
         public static Image LoadArt(string name)
         {
-            try
-            {
-                var s = typeof(Theme).Assembly.GetManifestResourceStream(name);
-                return s != null ? Image.FromStream(s) : null;
-            }
+            try { return Image.FromStream(new MemoryStream(File.ReadAllBytes(Path.Combine(Folder, name.Replace('/', '\\'))))); }
+            catch { return null; }
+        }
+
+        public static Icon LoadIcon()
+        {
+            try { return new Icon(Path.Combine(Folder, "icon.ico")); }
             catch { return null; }
         }
 
