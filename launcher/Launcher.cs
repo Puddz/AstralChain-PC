@@ -270,6 +270,12 @@ namespace AstralChainLauncher
                 "go through SDL3). 100 is the default, 0 turns rumble off, 200 is the strongest.",
                 OptKind.Number, "100", OptTarget.Game, v => v == "100" ? "" : "AC_RUMBLE=" + v);
             rumble.Min = 0; rumble.Max = 200;
+            Add("hd_rumble", "Controller", "HD Rumble (experimental)",
+                "The game's own vibration (the Switch's HD Rumble) played on a Switch Pro Controller, DualSense or " +
+                "Steam Controller through RenHDrum by Three-Dola (github.com/trzz1214/RenHDrum), instead of plain " +
+                "motor rumble. Xbox pads keep their normal rumble. RenHDrum sets its own strength; Rumble strength 0 " +
+                "still turns it off. Not yet tried on a real controller. Also in the in-game menu (F1).",
+                OptKind.Check, "0", OptTarget.Game, When("1", "AC_HD_RUMBLE=1"));
             Add("gpu_warm", "Shaders and performance", "Compile shaders for your GPU before playing",
                 "Takes about 10 s the first time and after driver updates; removes most shader pauses in play.",
                 OptKind.Check, "1", OptTarget.Setup, When("0", "AC_GPU_WARM=0"));
@@ -1513,7 +1519,7 @@ namespace AstralChainLauncher
             new[] { "Title screen", "port_credit", "title_own_twin" },
             new[] { "Mouse and keyboard", "mouse_look", ">mouse_sens=Camera sensitivity (%)", ">mouse_invert=Invert up and down",
                 "prompts" },
-            new[] { "Controller", "swap_ab", "rumble" },
+            new[] { "Controller", "swap_ab", "rumble", "hd_rumble" },
             new[] { "Shaders and performance", "gpu_warm", "async_submit", "bc7", "heap_in_ram" },
             new[] { "Troubleshooting", "gpu_astc", "gpl", "pipe_warm", "gpu_hang_ms", "record_input", "save_states",
                 "show_consoles", "extra_env" },

@@ -46,6 +46,9 @@ DOWNLOADS = {
     # (the game loads its SDL3.dll for controllers other than Xbox pads: hid_service.h)
     'sdl3': ('https://github.com/libsdl-org/SDL/releases/download/release-3.4.18/SDL3-3.4.18-win32-x64.zip',
              '75c2c0fc74e7d1206aaedc22893a35887332f4f85f5c8b74fddc10d177985f2c', ''),
+    # HD Rumble (issue #61, runtime/las/renhdrum): RenHDrum's DLL, a single file (prefix None), MIT OR Apache-2.0
+    'renhdrum': ('https://github.com/trzz1214/RenHDrum/releases/download/v0.7.2/renhdrum.dll',
+                 '07fc2ca91172016d467016a556bd40fe50c6a884dd3ac03801180534a037c63d', None),
 }
 ZIG = TOOLS/'zig'/'zig.exe'
 NSTOOL = TOOLS/'nstool'/'nstool.exe'
@@ -121,6 +124,11 @@ def fetch_tools():
             raise SetupError(f'{name}: the download does not match its pinned SHA-256 ({url})')
         partial = TOOLS/f'{name}.partial'
         shutil.rmtree(partial, ignore_errors=True)
+        if prefix is None:  # a single file, not an archive
+            partial.mkdir(parents=True)
+            archive.rename(partial/url.rsplit('/', 1)[1])
+            partial.rename(target)
+            continue
         with zipfile.ZipFile(archive) as z:
             for member in z.infolist():
                 if not member.filename.startswith(prefix) or member.is_dir():

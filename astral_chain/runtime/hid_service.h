@@ -70,6 +70,32 @@ static HANDLE rumble_event;
 static DWORD (WINAPI *xinput_set_state)(DWORD,void*);
 static volatile LONG xinput_pads;       /* bit i: XInput pad i answered (hid_xinput) */
 static int rumble_pct=-1;
+/* HD Rumble (issue #61; AC_HD_RUMBLE=1, launcher and in-game menu: HD Rumble): the game's own vibration values (both
+ * bands' amplitudes and frequencies, per side) go to RenHDrum (tools\renhdrum\renhdrum.dll, through the vendored bridge
+ * las/renhdrum), which plays them on a Switch Pro Controller, DualSense or Steam Controller opened through SDL here.
+ * Xbox pads stay on XInput and its two motors. The bridge is loaded by the SDL thread when the setting is first on;
+ * a pad it claims gets no SDL motor rumble from here. HOS_RENHDRUM=0 keeps the bridge from loading. */
+int rh_load(void);void rh_attach(void *pad);int rh_detach(void *pad);int rh_vibration(int side,float al,float fl,float ah,float fh);
+void rh_shutdown(void);int rh_is_active(void *pad);void rh_set_enabled(int on);void rh_set_switch_gen(int gen);
+const char *rh_status_line(void);
+extern volatile int ac_hd_rumble;  /* (live_settings.h) */
+static volatile LONG rh_state;     /* 0 not loaded, 1 loaded, -1 could not load */
+static int hd_rumble_wanted(void) {
+ if(ac_hd_rumble<0) {char v[4];DWORD n=GetEnvironmentVariableA("AC_HD_RUMBLE",v,sizeof(v));ac_hd_rumble=n==1 && v[0]=='1';}
+ return ac_hd_rumble>0;
+}
+/* The game's values for one side to RenHDrum: amplitudes 0..1, frequencies in Hz (160 and 320 at rest). Nothing while
+ * the window has no input focus or the rumble strength is 0. */
+static void hd_rumble_send(unsigned side,const float value[4],int on) {
+ if(rh_state!=1) return;
+ float v[4];
+ for(unsigned i=0;i<4;i++) {
+  float x=value[i];
+  if(i==0 || i==2) v[i]=on && x==x && x>0 ? (x>1 ? 1 : x) : 0;
+  else v[i]=x==x && x>=40 && x<=1300 ? x : i==1 ? 160.0f : 320.0f;  /* (NaN, infinities, out of range: the rest value) */
+ }
+ rh_vibration((int)side,v[0],v[1],v[2],v[3]);
+}
 static void rumble_set_percent(int percent) { rumble_pct=percent<0 ? 0 : percent>200 ? 200 : percent; }
 static int rumble_percent(void) {
  if(rumble_pct<0) {
@@ -79,6 +105,7 @@ static int rumble_percent(void) {
  return rumble_pct;
 }
 static void rumble_update(int focused) {
+ if(rumble_focus && !focused) {static const float rest[4]={0,160,0,320};hd_rumble_send(0,rest,0);hd_rumble_send(1,rest,0);}
  rumble_focus=focused;
  unsigned motor[2];
  for(unsigned band=0;band<2;band++) {
@@ -110,6 +137,7 @@ static DWORD WINAPI rumble_thread(void *argument) {
  return 0;
 }
 static void rumble_stop(void) {  /* (the game closes: nothing keeps buzzing) */
+ if(rh_state==1) rh_shutdown();  /* (a Pro Controller back in its normal mode, a DualSense's speaker and triggers off) */
  InterlockedExchange(&rumble_amp[0][0],0);InterlockedExchange(&rumble_amp[0][1],0);
  InterlockedExchange(&rumble_amp[1][0],0);InterlockedExchange(&rumble_amp[1][1],0);
  rumble_update(0);
@@ -143,6 +171,7 @@ static void hid_accept_vibration(const IpcRequest *request) {
   LONG v=a>0 ? (LONG)((a+powf(a,0.3f))*0.5f*65535.0f+0.5f) : 0;  /* (NaN and negatives: 0) */
   InterlockedExchange(&rumble_amp[device][band],v);
  }
+ hd_rumble_send(device,value,rumble_focus && rumble_percent()>0);
  rumble_update(rumble_focus);
 }
 typedef struct { uint64_t sequence; HidSample state; } HidSampleSlot;
@@ -302,7 +331,22 @@ static DWORD WINAPI sdl_pad_thread(void *argument) {
  uint64_t t0=GetTickCount64();
  uint32_t skipped[8];unsigned nskipped=0;
  void *pad=NULL;
+ int rh_on=0;  /* (HD Rumble: what the bridge was last told) */
  for(;;) {
+  {
+   int want=hd_rumble_wanted();
+   if(want && !rh_state) {
+    rh_set_switch_gen(1);
+    InterlockedExchange(&rh_state,rh_load() ? 1 : -1);
+    printf("[input] HD Rumble: %s\n",rh_status_line());
+    if(rh_state==1 && pad) rh_attach(pad);
+    rh_on=1;
+   }
+   if(rh_state==1 && want!=rh_on) {
+    rh_set_enabled(want);rh_on=want;
+    printf("[input] HD Rumble %s: %s\n",want ? "on" : "off",rh_status_line());
+   }
+  }
   if(vjoy && vbutton && vaxis) {
    double t=(GetTickCount64()-t0)/1000.0;
    uint32_t held=0;int16_t ax[6]={0,0,0,0,-32768,-32768}; /* (a virtual trigger's raw rest is its minimum) */
@@ -320,7 +364,9 @@ static DWORD WINAPI sdl_pad_thread(void *argument) {
   }
   update();
   if(pad && !connected(pad)) {
-   printf("[input] controller disconnected\n");close_pad(pad);pad=NULL;InterlockedExchange(&sdl_have,0);
+   printf("[input] controller disconnected\n");
+   if(rh_state==1) rh_detach(pad);
+   close_pad(pad);pad=NULL;InterlockedExchange(&sdl_have,0);
    SetThreadPriority(GetCurrentThread(),THREAD_PRIORITY_BELOW_NORMAL);
   }
   if(!pad) {
@@ -338,6 +384,7 @@ static DWORD WINAPI sdl_pad_thread(void *argument) {
     /* (automatic button icons: PS3/4/5 PlayStation, Switch Pro and Joy-Cons Switch, the rest Xbox) */
     sdl_pad_style=t>=4 && t<=6 ? 3 : t>=7 && t<=10 ? 2 : 1;
     pad=p;
+    if(rh_state==1) {rh_attach(pad);printf("[input] HD Rumble: %s\n",rh_status_line());}
    }
    if(ids) sdl_free(ids);
    /* No controller: look again in half a second, below normal priority. Polling every 4 ms here doubled the game's
@@ -355,7 +402,10 @@ static DWORD WINAPI sdl_pad_thread(void *argument) {
     * sending (or this thread stops), the pad stops by itself. */
    static LONG sent;static uint64_t sent_at;static void *sent_pad;
    LONG out=rumble_out;uint64_t now=GetTickCount64();
-   if(rumble && (out!=sent || pad!=sent_pad || (out && now-sent_at>=250))) {
+   if(rh_state==1 && rh_is_active(pad)) {  /* (HD Rumble has this pad: its motors stopped once, then left to it) */
+    if(sent && sent_pad==pad && rumble) rumble(pad,0,0,0);
+    sent=0;sent_pad=pad;
+   } else if(rumble && (out!=sent || pad!=sent_pad || (out && now-sent_at>=250))) {
     rumble(pad,(uint16_t)(out&65535),(uint16_t)((unsigned)out>>16),out ? 500 : 0);
     sent=out;sent_at=now;sent_pad=pad;
    }

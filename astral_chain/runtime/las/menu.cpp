@@ -89,6 +89,10 @@ std::vector<Opt> opts = {
      "On: the bottom button (Xbox A, PlayStation cross) confirms and talks, the right one goes back. The button icons follow.",
      CHECK, "0", nullptr, 0, 0, true},
     {"rumble", "Controller", "Rumble strength (%)", "0 turns rumble off.", NUMBER, "100", nullptr, 0, 200, true},
+    {"hd_rumble", "Controller", "HD Rumble (experimental)",
+     "The game's own vibration, played by RenHDrum on a Switch Pro Controller, DualSense or Steam Controller (Xbox pads "
+     "keep their normal rumble). Its strength is RenHDrum's own; Rumble strength 0 still turns it off. By Three-Dola: "
+     "github.com/trzz1214/RenHDrum.", CHECK, "0", nullptr, 0, 0, true},
     {"mouse_look", "Mouse", "Mouse moves the camera", "Click in the game to give it the mouse; hold Alt to get the cursor back.",
      CHECK, "1", nullptr, 0, 0, true},
     {"mouse_sens", "Mouse", "Camera sensitivity (%)", nullptr, NUMBER, "100", nullptr, 10, 500, true},
@@ -182,6 +186,7 @@ void read_session() {
         std::string k = o.key, v = o.def;
         if (k == "prompts") { std::string e = env("AC_PROMPTS"); if (!e.empty()) v = e == "0" ? "switch" : e; }
         else if (k == "rumble") { std::string e = env("AC_RUMBLE"); if (!e.empty()) v = e; }
+        else if (k == "hd_rumble") v = env("AC_HD_RUMBLE") == "1" ? "1" : "0";
         else if (k == "swap_ab") v = env("AC_SWAP_AB") == "1" ? "1" : "0";
         else if (k == "hud_edges") v = env("AC_HUD_EDGES") == "1" ? "1" : "0";
         else if (k == "mouse_look") v = env("AC_MOUSE_LOOK") == "0" ? "0" : "1";

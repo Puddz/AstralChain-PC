@@ -26,7 +26,8 @@ IMGUI = PROJECT/'third_party/imgui'  # Dear ImGui (in-game menu: runtime/las/men
 IMGUI_SOURCES = ('imgui.cpp', 'imgui_draw.cpp', 'imgui_tables.cpp', 'imgui_widgets.cpp', 'backends/imgui_impl_vulkan.cpp')
 GLSLANG = PROJECT/'tools/glslang/bin/glslang.exe'
 VULKAN_DLL = Path('C:/Windows/System32/vulkan-1.dll')
-OBJECT_LAYER = ('nvn/objects.c', 'nvn/cmdbuf.c', 'nvn/formats.c', 'nvn/tegra.c', 'nvn/astc.c')
+OBJECT_LAYER = ('nvn/objects.c', 'nvn/cmdbuf.c', 'nvn/formats.c', 'nvn/tegra.c', 'nvn/astc.c',
+                'renhdrum/renhdrum_recomp_bridge.c', 'renhdrum/host.c')  # (HD Rumble, issue #61: renhdrum/README.md)
 VULKAN_LAYER = ('nvn/vulkan/device.c', 'nvn/vulkan/exec.c', 'nvn/vulkan/textures.c', 'nvn/vulkan/shaders.c',
                 'nvn/vulkan/spirv_cache.c', 'nvn/vulkan/astc_gpu.c', 'nvn/vulkan/bc7_gpu.c', 'nvn/vulkan/texdump.c', 'nvn/vulkan/texreplace.c', 'nvn/vulkan/ao.c', 'nvn/vulkan/hdr.c',
                 'shaderc_glslang.c', 'game_hooks_neutral.c', 'button_prompts.c', 'vma.cpp', 'menu.cpp')

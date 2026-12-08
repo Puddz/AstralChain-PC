@@ -4,6 +4,15 @@ Fixes marked *not yet confirmed* were tested in scripted runs, but not yet confi
 
 **2026-12-08**
 
+- **HD Rumble through RenHDrum** (issue #61; experimental, off by default, *not yet tried on a real controller*): a
+  new setting, *HD Rumble*, in the launcher (Controller) and the in-game menu (F1, applies at once). The game's own
+  vibration values (the Switch's HD Rumble: two bands per side, each an amplitude and a frequency) go to
+  [RenHDrum](https://github.com/trzz1214/RenHDrum) by Three-Dola, which plays them on a Switch Pro Controller,
+  DualSense (its voice-coil haptics) or Steam Controller, instead of turning them into plain motor rumble. Xbox pads
+  keep their normal rumble. Setup downloads `renhdrum.dll` 0.7.2 (SHA-256 checked) into `tools\renhdrum`; the next
+  Play does this by itself. Checked here without such a controller: the DLL loads, an unsupported pad keeps normal
+  rumble, a missing DLL or `HOS_RENHDRUM=0` falls back to normal rumble, and the street route runs as before.
+
 - **Low latency mode: NVIDIA Reflex and AMD Anti-Lag 2** (issue #58; experimental, off by default, *not yet confirmed
   in play*): a new setting in the launcher (next to *Presentation mode*) and the in-game menu (F1, applies at once):
   Off, On, On + boost. With it on, the game no longer runs frames ahead of the GPU: after each frame it waits until
