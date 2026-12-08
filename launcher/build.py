@@ -25,10 +25,8 @@ def main():
     command = [str(csc), '/nologo', '/target:winexe', '/optimize+', '/platform:anycpu', f'/out:{OUTPUT}',
                f'/win32manifest:{HERE/"launcher.manifest"}', *(f'/r:{FRAMEWORK/r}' for r in REFERENCES),
                str(HERE/'Launcher.cs')]
-    for art in sorted((HERE/'art').glob('*.jpg')):  # (the backgrounds, embedded: the exe stays one file)
-        command.insert(-1, f'/resource:{art},art/{art.name}')
-    if (HERE/'icon.ico').is_file():
-        command.insert(-1, f'/win32icon:{HERE/"icon.ico"}')
+    # (no embedded pictures or icon: the launcher loads launcher/art/*.jpg and launcher/icon.ico at run time. With
+    # them in it, 7 of 69 virus scanners on VirusTotal flagged the exe by machine learning; without, 1.)
     result = subprocess.run(command, capture_output=True, text=True, errors='replace')
     print((result.stdout + result.stderr).strip())
     if result.returncode:
