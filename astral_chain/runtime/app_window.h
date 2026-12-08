@@ -122,6 +122,7 @@ void ac_setting_apply(const char *key,const char *value) {
  int on=value && !strcmp(value,"1");
  if(!strcmp(key,"prompts")) ac_prompt_style=ac_prompt_parse(value);
  else if(!strcmp(key,"rumble")) {rumble_set_percent(atoi(value));rumble_update(rumble_focus);}
+ else if(!strcmp(key,"hd_rumble")) ac_hd_rumble=on;  /* (the SDL controller thread acts on it: hid_service.h) */
  else if(!strcmp(key,"mouse_look")) {mouse_config();mouse_look_on=on;ac_mouse_look=on;}
  else if(!strcmp(key,"mouse_sens")) {mouse_config();double s=atof(value)/100.0;if(s>=0.05 && s<=20) mouse_sens=s;}
  else if(!strcmp(key,"mouse_invert")) {mouse_config();mouse_invert=on;}

@@ -10,6 +10,7 @@
 | [VulkanMemoryAllocator](https://github.com/GPUOpen-LibrariesAndSDKs/VulkanMemoryAllocator) | `third_party/VulkanMemoryAllocator/` | 3.1.0 | MIT, `third_party/VulkanMemoryAllocator/LICENSE.txt` |
 | [Dear ImGui](https://github.com/ocornut/imgui) | `third_party/imgui/` (core and `backends/imgui_impl_vulkan`; the in-game settings menu) | v1.91.9b (`f5befd2d29e66809cd1110a152e375a7f1981f06`) | MIT, `third_party/imgui/LICENSE.txt` |
 | [bc7enc](https://github.com/richgel999/bc7enc) | `third_party/bc7enc/` (`bc7enc.c`, `bc7enc.h`; the optional BC7 texture preparation) | commit `f66c2e489b07138f2673a2fb3d27c1aa1d565c48` | MIT or public domain, `third_party/bc7enc/LICENSE` |
+| [RenHDrum](https://github.com/trzz1214/RenHDrum) recomp bridge, modified (HD Rumble) | `astral_chain/runtime/las/renhdrum/` (`renhdrum_recomp_bridge.c`, `.h`, `renhdrum.h`; changes listed in its `README.md`) | v0.7.2 | MIT or Apache-2.0, `astral_chain/runtime/las/renhdrum/LICENSE-MIT`, `NOTICE` |
 | [AstralChain-Dynamic-FPS](https://github.com/yogesh1239/AstralChain-Dynamic-FPS) | `third_party/AstralChain-Dynamic-FPS/1.0.1.pchtxt` (`mods/Dynamic-60fps/exefs/1.0.1.pchtxt`) | v1.1.1, commit `79965b4df077f64b27b74456d0db88c6afac5bbe` | MIT, `third_party/AstralChain-Dynamic-FPS/LICENSE` |
 
 ### AMD FidelityFX Super Resolution 1
@@ -47,6 +48,7 @@ build time by `astral_chain/shader_build.py`. The vendored file itself is unchan
 | [Zig](https://ziglang.org/) (C compiler) | 0.17.0 | MIT |
 | [glslang](https://github.com/KhronosGroup/glslang) | 16.6.0 | BSD-3-Clause and others (see its archive) |
 | [NSTool](https://github.com/jakcron/nstool) | 1.9.2 | MIT |
+| [RenHDrum](https://github.com/trzz1214/RenHDrum) (`renhdrum.dll`, HD Rumble) | 0.7.2 | MIT or Apache-2.0 |
 
 ## Python packages (installed by setup)
 
