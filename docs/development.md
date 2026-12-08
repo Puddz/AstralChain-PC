@@ -225,8 +225,10 @@ would take longer. `python -m astral_chain.bc7_cache --keys <file>` lists the pr
 
 `Astral Chain Launcher.exe` is built from `launcher/Launcher.cs` by `python launcher\build.py`, with the C# 5
 compiler of the .NET Framework 4 that ships with Windows. Rebuild and commit the exe whenever the source changes.
-The backgrounds in `launcher/art/` (every `.jpg`, in file name order; the first is the default) are embedded in the
-exe and picked with the arrows at the top right (`background=` in `launcher.ini`); `launcher/icon.ico` is its icon; the window is
+The backgrounds in `launcher/art/` (every `.jpg`, in file name order; the first is the default) are loaded from that
+folder at run time and picked with the arrows at the top right (`background=` in `launcher.ini`); `launcher/icon.ico`
+is the window's icon, also loaded at run time. Neither is embedded in the exe: with them in it, machine-learning virus
+scanners took the exe for a dropper (7 of 69 on VirusTotal, Microsoft's among them; 1 of 69 without). The window is
 borderless and draws its own buttons (`Theme`, `NeonButton`, `GlyphButton`, `NeonProgress`).
 
 - It runs the same steps as the .cmd files: `.venv` and `requirements.txt`, then `setup_game` (install;
