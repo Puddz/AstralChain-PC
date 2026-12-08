@@ -25,3 +25,6 @@ uint64_t renderer_fence_seq(void) { return ++fence; }
 void renderer_wait_seq(uint64_t seq) { (void)seq; }
 uint64_t renderer_wait_target(uint64_t seq) { (void)seq; return 0; }
 int renderer_seq_done(uint64_t seq) { (void)seq; return 1; }
+uint64_t vk_latency_frame(void) { return 0; }  // (low latency: nothing to do without a GPU)
+void vk_latency_present_id(uint64_t id) { (void)id; }
+void vk_latency_sleep(void) {}

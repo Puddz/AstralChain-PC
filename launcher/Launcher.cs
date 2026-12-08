@@ -154,6 +154,13 @@ namespace AstralChainLauncher
                 "the game when the desktop is busy. Immediate: tearing, lowest latency.", OptKind.Choice, "mailbox",
                 OptTarget.Game, v => v == "mailbox" ? "" : "LARECOMP_VK_PRESENT=" + v);
             present.Choices = new[] { "mailbox|Mailbox (default)", "fifo|Vsync (FIFO)", "immediate|Immediate" };
+            var lowLatency = Add("low_latency", "Display", "Low latency mode (experimental)",
+                "NVIDIA Reflex or AMD Anti-Lag 2, whichever your GPU's driver offers: the game no longer runs ahead " +
+                "of the GPU, so what you press shows sooner. Helps where the GPU is the limit; at a steady 60 fps " +
+                "with GPU time to spare it changes little. On + boost (NVIDIA): the GPU's clocks are kept up. The " +
+                "detailed frame rate display shows whether it is on. Also in the in-game menu (F1).",
+                OptKind.Choice, "0", OptTarget.Game, v => v == "1" || v == "2" ? "AC_LOW_LATENCY=" + v : "");
+            lowLatency.Choices = new[] { "0|Off (default)", "1|On", "2|On + boost" };
             var resolution = Add("resolution", "Display", "Render resolution (experimental)",
                 "The size the game draws its picture at. 1600x900 is the Switch's docked resolution (default, with " +
                 "the game's own dynamic resolution). Smaller sizes (down to 854x480) are for slow GPUs: the game " +
@@ -1479,7 +1486,7 @@ namespace AstralChainLauncher
             new[] { "Game", "uncapped", "cutscene_fps_30", "ignore_focus", "save_snapshots" },
             new[] { "Sound", "audio_resync", "cut_carry", "surround", ">gain_fl", ">gain_fr", ">gain_c", ">gain_lfe", ">gain_sl", ">gain_sr", ">sub_bass" },
             new[] { "Picture", "fullscreen", "resolution", "handheld", "upscaler", ">fsr_sharpness=FSR 1 sharpening", "aniso",
-                "ao", "shadow_res", "present" },
+                "ao", "shadow_res", "present", "low_latency" },
             new[] { "HDR (experimental)", "hdr=HDR output", ">hdr_peak", ">hdr_game", ">hdr_ui", ">hdr_hue" },
             new[] { "Anti-aliasing and upscaling (experimental)", "temporal=Method", ">temporal_quality=Quality",
                 ">temporal_sharpness" },
