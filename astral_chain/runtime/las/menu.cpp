@@ -492,6 +492,7 @@ float box_w, box_pad;
 bool box_open, box_body, box_first;
 // (the boxes closed by their header, by title: launcher.ini menu_closed, titles with | between them)
 std::set<std::string> boxes_closed;
+std::string menu_tab;  // the settings page's tab, by its group's name (launcher.ini menu_tab, or AC_MENU_TAB)
 int menu_size = 100;  // the menu's own size, percent (launcher.ini menu_size, or AC_MENU_SIZE: 60-160)
 
 // A box's header: a click (or A on it) closes or opens the box. False: closed, its settings are not drawn.
@@ -531,10 +532,21 @@ bool box_begin(const char *title) {
 void box_row() {  // (before each setting: a line above it, but for the box's first)
     if (!box_first) {
         float y = ImGui::GetCursorScreenPos().y - ImGui::GetStyle().ItemSpacing.y * 0.5f;
+        float t = ImGui::GetFontSize() * 0.09f;  // (issue #43: thicker and brighter than the first 1-pixel line)
         ImGui::GetWindowDrawList()->AddLine(ImVec2(box_p0.x + box_pad, y), ImVec2(box_p0.x + box_w - box_pad, y),
-                                            ImGui::GetColorU32(ImVec4(0.25f, 0.32f, 0.5f, 0.3f)));
+                                            ImGui::GetColorU32(ImVec4(0.42f, 0.53f, 0.8f, 0.75f)), t < 1.5f ? 1.5f : t);
     }
     box_first = false;
+}
+
+// A box with no header (a tab's settings: the tab says what they are).
+void box_plain() {
+    box_pad = ImGui::GetFontSize() * 0.6f;
+    box_p0 = ImGui::GetCursorScreenPos();
+    box_w = ImGui::GetContentRegionAvail().x;
+    ImGui::Dummy(ImVec2(0, box_pad * 0.3f));
+    ImGui::Indent(box_pad);
+    box_open = box_first = box_body = true;
 }
 
 void box_end() {
@@ -572,23 +584,73 @@ void draw(float scale) {
     key_chip("F2", "HUD layout and size", false);
     key_chip("F3", "hide the HUD", false);
     if (env("AC_SAVE_STATES") == "1") { key_chip("F6", "save a state", false); key_chip("F7", "load it", false); }
-    else {  // (off in this run: the setting below, under Game, turns them on for the next start)
+    else {  // (off in this run: the setting in the Game tab turns them on for the next start)
         bool next = false;
         for (Opt &o : opts) if (!strcmp(o.key, "save_states")) next = o.value == "1";
-        key_chip("F6 / F7", next ? "save states: on when the game is next started" : "save states: off (turn on under Game, below)", false);
+        key_chip("F6 / F7", next ? "save states: on when the game is next started" : "save states: off (turn on in the Game tab)", false);
     }
     key_chip("F11", "fullscreen", false);
     ImGui::PushTextWrapPos(0);
-    ImGui::TextDisabled("The game does not get your input while this is open. (?) after a name: point at it, or move to the setting, for more. A box's title closes and opens it.");
+    ImGui::TextDisabled("The game does not get your input while this is open. (?) after a name: point at it, or move to the setting, for more. "
+                        "LB and RB on a controller switch the tab.");
     ImGui::PopTextWrapPos();
     ImGui::Spacing();
-    const char *group = nullptr;
-    float label_w = ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x * 0.5f;
+    ImGuiStyle &st = ImGui::GetStyle();
     float fs = ImGui::GetFontSize();
-    bool show = true;
+    // The tabs (issue #43): one per group of settings, then This menu. Buttons in rows, so all of them are in view at
+    // any size; LB and RB step through them.
+    std::vector<const char *> tabs;
     for (Opt &o : opts) {
-        if (!group || strcmp(group, o.group)) { group = o.group; box_end(); show = box_begin(group); }
-        if (!show) continue;
+        bool seen = false;
+        for (const char *t : tabs) seen = seen || !strcmp(t, o.group);
+        if (!seen) tabs.push_back(o.group);
+    }
+    tabs.push_back("This menu");
+    int n = (int)tabs.size(), cur = 0;
+    for (int i = 0; i < n; i++) if (menu_tab == tabs[i]) cur = i;
+    int was = cur;
+    if (!busy && ImGui::IsKeyPressed(ImGuiKey_GamepadL1, false)) cur = (cur + n - 1) % n;
+    if (!busy && ImGui::IsKeyPressed(ImGuiKey_GamepadR1, false)) cur = (cur + 1) % n;
+    {
+        float avail = ImGui::GetContentRegionAvail().x, gap = st.ItemSpacing.x * 0.5f, used = 0;
+        ImDrawList *dl = ImGui::GetWindowDrawList();
+        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(gap, gap));
+        for (int i = 0; i < n; i++) {
+            std::string label = tabs[i];
+            size_t x = label.find(" (experimental)");  // (the tab is short; the page says it)
+            if (x != std::string::npos) label.erase(x);
+            float w = ImGui::CalcTextSize(label.c_str()).x + st.FramePadding.x * 2;
+            if (i && used + gap + w <= avail) { ImGui::SameLine(); used += gap + w; }
+            else used = w;
+            bool sel = i == cur;
+            ImGui::PushStyleColor(ImGuiCol_Button, sel ? ImVec4(0.2f, 0.34f, 0.64f, 1) : ImVec4(0.09f, 0.153f, 0.29f, 1));
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, sel ? ImVec4(0.24f, 0.4f, 0.72f, 1) : ImVec4(0.13f, 0.22f, 0.42f, 1));
+            ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.26f, 0.43f, 0.78f, 1));
+            ImGui::PushID(i);
+            if (ImGui::Button(label.c_str())) cur = i;
+            ImGui::PopID();
+            ImGui::PopStyleColor(3);
+            if (sel) {  // (a bright bar under the open tab)
+                ImVec2 a = ImGui::GetItemRectMin(), b = ImGui::GetItemRectMax();
+                dl->AddRectFilled(ImVec2(a.x, b.y - fs * 0.14f), b, ImGui::GetColorU32(ImVec4(0.55f, 0.7f, 1, 1)));
+            }
+        }
+        ImGui::PopStyleVar();
+    }
+    if (cur != was || menu_tab != tabs[cur]) {
+        if (cur != was) { saved_ok = save("menu_tab", tabs[cur]); printf("[menu] menu_tab=%s\n", tabs[cur]); fflush(stdout); }
+        menu_tab = tabs[cur];
+    }
+    ImGui::Spacing();
+    // (the tab's settings scroll on their own, above the buttons at the foot)
+    float foot = st.ItemSpacing.y * 4 + 2 + ImGui::GetTextLineHeightWithSpacing() * (1 + restart_needed + !saved_ok) +
+                 ImGui::GetFrameHeightWithSpacing();
+    ImGui::BeginChild(tabs[cur], ImVec2(0, -foot), ImGuiChildFlags_NavFlattened);
+    float label_w = ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x * 0.5f;
+    bool menu_page = cur == n - 1;
+    if (!menu_page) box_plain();
+    for (Opt &o : opts) {
+        if (menu_page || strcmp(o.group, tabs[cur])) continue;
         ImGui::PushID(o.key);
         box_row();
         bool off = unused(o), child = is_child(o);
@@ -699,8 +761,9 @@ void draw(float scale) {
         ImGui::PopID();
     }
     box_end();
-    if (box_begin("This menu")) {  // (its size: set when the slider is let go, as the whole menu changes with it)
+    if (menu_page) {  // (its size: set when the slider is let go, as the whole menu changes with it)
         static int pending = -1;
+        box_plain();
         box_row();
         ImGui::AlignTextToFramePadding();
         ImGui::TextUnformatted("Size");
@@ -716,9 +779,14 @@ void draw(float scale) {
             fflush(stdout);
         }
         ImGui::TextDisabled("The size of this menu's text and window, and of the HUD layout page (F2).");
+        box_end();
     }
-    box_end();
-    ImGui::Spacing();
+    {   // (test) AC_MENU_SCROLL=<percent>: the tab's settings scrolled that far down
+        static int test_scroll = -2;
+        if (test_scroll == -2) { std::string e = env("AC_MENU_SCROLL"); test_scroll = e.empty() ? -1 : atoi(e.c_str()); }
+        if (test_scroll >= 0) ImGui::SetScrollY(ImGui::GetScrollMaxY() * test_scroll / 100.0f);
+    }
+    ImGui::EndChild();
     ImGui::Separator();
     if (restart_needed) ImGui::TextColored(ImVec4(1, 0.8f, 0.4f, 1), "Some changes apply when you next start the game.");
     if (!saved_ok) ImGui::TextColored(ImVec4(1, 0.5f, 0.4f, 1), "Could not save to userdata\\launcher.ini: changes last until you close the game.");
@@ -746,11 +814,6 @@ void draw(float scale) {
         ImGui::EndPopup();
     }
     InterlockedExchange(&ac_menu_modal, quit_asked);
-    {   // (test) AC_MENU_SCROLL=<percent>: the list scrolled that far down
-        static int test_scroll = -2;
-        if (test_scroll == -2) { std::string e = env("AC_MENU_SCROLL"); test_scroll = e.empty() ? -1 : atoi(e.c_str()); }
-        if (test_scroll >= 0) ImGui::SetScrollY(ImGui::GetScrollMaxY() * test_scroll / 100.0f);
-    }
     ImGui::End();
 }
 
@@ -811,6 +874,8 @@ void load_layout() {
     if (t.empty()) t = load("menu_size");
     pct = atoi(t.c_str());
     if (pct >= 60 && pct <= 160) menu_size = pct;
+    menu_tab = env("AC_MENU_TAB");
+    if (menu_tab.empty()) menu_tab = load("menu_tab");
     t = env("AC_MENU_CLOSED");
     if (t.empty()) t = load("menu_closed");
     for (size_t at = 0; at < t.size();) {
