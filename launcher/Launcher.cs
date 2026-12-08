@@ -1508,7 +1508,7 @@ namespace AstralChainLauncher
                 "show_consoles", "extra_env" },
         };
 
-        // (a box's title: answers BM_CLICK as the launcher's buttons do, for UI tests and screen readers' default action)
+        // (a box's tab: answers BM_CLICK as the launcher's buttons do, for UI tests and screen readers' default action)
         class BoxHead : Label
         {
             protected override void WndProc(ref Message m)
@@ -1522,10 +1522,12 @@ namespace AstralChainLauncher
         class Box { public string Title; public Panel Body; public Label Head; public Control End; public List<Row> Rows = new List<Row>(); }
 
         readonly List<Box> boxes = new List<Box>();
-        readonly HashSet<string> closed = new HashSet<string>();
+        string current;  // the open tab: its box's title (settings_tab)
         Panel list;
-        Control listTop, listEnd;
+        FlowLayoutPanel strip;
+        Control listTop, listEnd, foot;
         ToolTip tips;
+        static readonly Color HeadBack = Color.FromArgb(23, 39, 74), HeadOn = Color.FromArgb(44, 76, 140), HeadLit = Color.FromArgb(33, 56, 107);
 
         List<Box> Arrange()
         {
@@ -1581,35 +1583,54 @@ namespace AstralChainLauncher
             return sb.ToString();
         }
 
-        // Where each box goes, by what is open: sizes come from the controls themselves, which Windows has scaled
+        // The tabs (issue #43): one box at a time, under the tab strip. Sizes come from the controls themselves, which
+        // Windows has scaled.
         void Relayout()
         {
-            if (boxes.Count == 0) return;
+            if (boxes.Count == 0 || foot == null) return;
+            Box cur = boxes.FirstOrDefault(x => x.Title == current) ?? boxes[0];
+            current = cur.Title;
+            int gap = Math.Max(4, cur.Head.Height / 4), bottom = 0;
+            listTop.Height = TextRenderer.MeasureText(listTop.Text, listTop.Font, new Size(listTop.Width, 1000), TextFormatFlags.WordBreak).Height + 2;
+            strip.Top = listTop.Bottom + gap;
+            foreach (Control c in strip.Controls) bottom = Math.Max(bottom, c.Bottom);
+            strip.Height = bottom;
             list.SuspendLayout();
-            Point scroll = list.AutoScrollPosition;
             list.AutoScrollPosition = new Point(0, 0);
-            int gap = Math.Max(4, boxes[0].Head.Height / 3);
-            int y = listTop.Bottom + gap;
             foreach (var b in boxes)
             {
-                bool open = !closed.Contains(b.Title);
-                foreach (Control c in b.Body.Controls) if (c != b.Head) c.Visible = open;
-                b.Head.Text = (open ? "▾  " : "▸  ") + b.Title;
-                b.Body.Top = y;
-                b.Body.Height = open ? b.End.Bottom : b.Head.Bottom + 1;
-                y += b.Body.Height + gap;
-                b.Body.Invalidate();
+                b.Head.BackColor = b == cur ? HeadOn : HeadBack;
+                b.Head.Invalidate();
+                b.Body.Visible = b == cur;
             }
-            listEnd.Top = y;
+            list.Top = strip.Bottom + gap;
+            list.Height = foot.Top - gap - list.Top;
+            cur.Body.Top = 0;
+            cur.Body.Height = cur.End.Bottom;
+            listEnd.Top = cur.Body.Bottom + gap;
             list.ResumeLayout();
-            list.AutoScrollPosition = new Point(-scroll.X, -scroll.Y);
         }
 
-        void Toggle(Box b)
+        void Pick(Box b)
         {
-            if (!closed.Remove(b.Title)) closed.Add(b.Title);
+            if (b.Title == current) return;
+            current = b.Title;
             Relayout();
-            try { settings.Set("settings_closed", string.Join("|", closed.OrderBy(x => x))); settings.Save(); } catch { }
+            try { settings.Set("settings_tab", current); settings.Save(); } catch { }
+        }
+
+        // Ctrl+Tab and Ctrl+Shift+Tab (or Ctrl+Page Down / Up) step through the tabs
+        protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
+        {
+            int step = keyData == (Keys.Control | Keys.Tab) || keyData == (Keys.Control | Keys.PageDown) ? 1
+                     : keyData == (Keys.Control | Keys.Shift | Keys.Tab) || keyData == (Keys.Control | Keys.PageUp) ? -1 : 0;
+            if (step != 0 && boxes.Count > 0)
+            {
+                int i = boxes.FindIndex(x => x.Title == current);
+                Pick(boxes[((i < 0 ? 0 : i) + step + boxes.Count) % boxes.Count]);
+                return true;
+            }
+            return base.ProcessCmdKey(ref msg, keyData);
         }
 
         protected override void OnShown(EventArgs e) { base.OnShown(e); Relayout(); }
@@ -1645,17 +1666,21 @@ namespace AstralChainLauncher
                 using (var line = new Pen(Theme.Accent, 2)) e.Graphics.DrawLine(line, 1, 43, 120, 43);
             };
 
-            var panel = new Panel { Location = new Point(1, 44), Size = new Size(558, 544), AutoScroll = true };
+            tips = new ToolTip { AutoPopDelay = 30000, InitialDelay = 300, ReshowDelay = 100 };
+            current = settings.Raw("settings_tab");
+            listTop = new Label { ForeColor = Theme.Dim, Location = new Point(12, 50), Size = new Size(536, 50),
+                Text = "Keys in the game: F1 settings, F2 HUD layout and size, F3 hide the HUD, F6 / F7 save and load a state " +
+                       "(Save states, in the Troubleshooting tab), F11 fullscreen.\n(?) after a name: point at it for more. " +
+                       "Ctrl+Tab: the next tab." };
+            Controls.Add(listTop);
+            // (the tabs, in rows: all of them in view)
+            strip = new FlowLayoutPanel { Location = new Point(11, 102), Size = new Size(538, 120), WrapContents = true,
+                FlowDirection = FlowDirection.LeftToRight, BackColor = BackColor, Margin = Padding.Empty, Padding = Padding.Empty };
+            Controls.Add(strip);
+            var panel = new Panel { Location = new Point(1, 230), Size = new Size(558, 358), AutoScroll = true };
             Controls.Add(panel);
             list = panel;
-            tips = new ToolTip { AutoPopDelay = 30000, InitialDelay = 300, ReshowDelay = 100 };
-            foreach (var t in (settings.Raw("settings_closed") ?? "").Split('|')) if (t.Length > 0) closed.Add(t);
-            listTop = new Label { ForeColor = Theme.Dim, Location = new Point(12, 8), Size = new Size(516, 50),
-                Text = "Keys in the game: F1 settings, F2 HUD layout and size, F3 hide the HUD, F6 / F7 save and load a state " +
-                       "(Save states, under Troubleshooting), F11 fullscreen.\nA box's title closes and opens it. (?) after a " +
-                       "name: point at it for more." };
-            panel.Controls.Add(listTop);
-            Color boxBack = Color.FromArgb(17, 22, 38), headBack = Color.FromArgb(23, 39, 74), edge = Color.FromArgb(43, 58, 92);
+            Color boxBack = Color.FromArgb(17, 22, 38), edge = Color.FromArgb(43, 58, 92);
             foreach (var box in Arrange())
             {
                 var b = box;
@@ -1665,22 +1690,34 @@ namespace AstralChainLauncher
                     var c = (Control)s;
                     using (var pen = new Pen(edge)) e.Graphics.DrawRectangle(pen, 0, 0, c.Width - 1, c.Height - 1);
                 };
-                b.Head = new BoxHead { Text = b.Title, Font = new Font("Segoe UI Semibold", 9.5F), ForeColor = Theme.Text,
-                    BackColor = headBack, Location = new Point(1, 1), Size = new Size(518, 26), Padding = new Padding(8, 0, 0, 0),
-                    TextAlign = ContentAlignment.MiddleLeft, Cursor = Cursors.Hand };
-                b.Head.Click += (s, e) => Toggle(b);
-                b.Head.MouseEnter += (s, e) => b.Head.BackColor = Color.FromArgb(33, 56, 107);
-                b.Head.MouseLeave += (s, e) => b.Head.BackColor = headBack;
-                b.Body.Controls.Add(b.Head);
-                int y = 33;
+                string tab = b.Title.Replace(" (experimental)", "");  // (the tab is short; the box's settings say it)
+                b.Head = new BoxHead { Text = tab, Font = new Font("Segoe UI Semibold", 9F), ForeColor = Theme.Text,
+                    BackColor = HeadBack, AutoSize = true, Padding = new Padding(8, 5, 8, 5), Margin = new Padding(0, 0, 4, 4),
+                    Cursor = Cursors.Hand, AccessibleName = b.Title };
+                b.Head.Click += (s, e) => Pick(b);
+                b.Head.MouseEnter += (s, e) => { if (b.Title != current) b.Head.BackColor = HeadLit; };
+                b.Head.MouseLeave += (s, e) => b.Head.BackColor = b.Title == current ? HeadOn : HeadBack;
+                b.Head.Paint += (s, e) =>
+                {   // (a bright bar under the open tab)
+                    var c = (Control)s;
+                    if (b.Title == current) using (var bar = new SolidBrush(Theme.Accent)) e.Graphics.FillRectangle(bar, 0, c.Height - 3, c.Width, 3);
+                };
+                strip.Controls.Add(b.Head);
+                if (b.Title != tab)
+                {
+                    var note = new Label { Text = b.Title, Font = new Font("Segoe UI Semibold", 9.5F), ForeColor = Theme.Text,
+                        Location = new Point(12, 8), AutoSize = true };
+                    b.Body.Controls.Add(note);
+                }
+                int y = b.Title != tab ? 34 : 10;
                 bool firstRow = true;
                 foreach (var row in b.Rows)
                 {
                     Opt o = row.O;
                     if (!firstRow)
-                    {
-                        b.Body.Controls.Add(new Panel { Location = new Point(12, y), Size = new Size(496, 1), BackColor = Color.FromArgb(30, 42, 70) });
-                        y += 5;
+                    {   // (issue #43: thicker and brighter than the first 1-pixel line)
+                        b.Body.Controls.Add(new Panel { Location = new Point(12, y), Size = new Size(496, 2), BackColor = Color.FromArgb(62, 82, 128) });
+                        y += 7;
                     }
                     firstRow = false;
                     int x = 12 + (row.Child ? 18 : 0);
@@ -1743,7 +1780,6 @@ namespace AstralChainLauncher
             }
             listEnd = new Label { Location = new Point(0, 0), Size = new Size(1, 1) };
             panel.Controls.Add(listEnd);
-            Relayout();
             // (an option that does nothing with what another is set to is greyed out; issue #34)
             Depend("fsr_sharpness", "upscaler", v => v == "fsr1");
             Depend("temporal_quality", "temporal", v => v != "off");
@@ -1759,6 +1795,7 @@ namespace AstralChainLauncher
             Controls.Add(defaults);
             Controls.Add(ok);
             Controls.Add(cancelButton);
+            foot = defaults;
             KeyPreview = true;
             KeyDown += (s, e) => { if (e.KeyCode == Keys.Escape) DialogResult = DialogResult.Cancel; };
             AutoScaleDimensions = new SizeF(96F, 96F);

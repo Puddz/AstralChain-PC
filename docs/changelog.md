@@ -4,6 +4,12 @@ Fixes marked *not yet confirmed* were tested in scripted runs, but not yet confi
 
 **2026-12-08**
 
+- **Tabs in the settings, and clearer lines between them** (issue #43): the launcher's Settings window and the in-game
+  menu (F1) now show one group of settings at a time, on tabs along the top (in rows, so all of them are in view),
+  instead of one long list to scroll. Each remembers the tab it was last on. In the launcher, Ctrl+Tab and
+  Ctrl+Shift+Tab switch tabs; in the in-game menu, LB and RB on a controller. The lines between the settings are
+  thicker and brighter in both.
+
 - **HD Rumble through RenHDrum** (issue #61; experimental, off by default, *not yet tried on a real controller*): a
   new setting, *HD Rumble*, in the launcher (Controller) and the in-game menu (F1, applies at once). The game's own
   vibration values (the Switch's HD Rumble: two bands per side, each an amplitude and a frequency) go to

@@ -8,6 +8,10 @@ most apply at once; the ones that cannot say *Applies at the next start*.
 Running the game without the launcher (`astral_chain\run_guarded.ps1 -Env`, or the launcher's **Extra environment
 variables**), each setting is the environment variable in its last column.
 
+Both put their settings on tabs, one per group (the headings below), with all the tabs in view at the top. In the
+launcher, **Ctrl+Tab** and **Ctrl+Shift+Tab** step through them; in the in-game menu, **LB** and **RB** on a
+controller. Each remembers the tab it was last on (`settings_tab`, `menu_tab`).
+
 The keyboard keys are in the launcher's **Controls** window, not here.
 
 - [Game](#game)
@@ -106,7 +110,7 @@ These are in the **Display** group (and **F1**).
 | **Highlight hue correction (%)** **F1** | 80 | With HDR output: 100 keeps bright colours (fire, sparks) turning towards white as in the game's own picture, 0 keeps them saturated. Applies at once | `AC_HDR_HUE=0` to `100` |
 | **Ambient occlusion** **F1** | Off | Darkens creases, corners and the ground under characters and objects, where little of the surrounding light reaches; the game has none of its own. Computed at half resolution from the depth buffer once the game has lit its opaque world, before transparent surfaces, bloom and the HUD; it takes only the light the sky gives and leaves the game's fog alone. **Low** and **High** darken alike; **High** searches more directions. Ported from [captainj-sparrow's port](https://github.com/captainj-sparrow/astral-chain-pc-recomp) (its `gi` level is not ported). About 0.35 ms per frame at 2560x1440 on an RTX 4090. Applies at once | `AC_AO=low` or `high` |
 | **Shadow resolution** **F1** | The game's own | How finely the shadows of characters and objects are drawn. **The game's own**: as on the Switch, one 2048x2048 shadow map; from close up or at a high resolution the shadows' edges show as blocks. **2x**, **4x**, **8x**: the shadow map that many times finer each way, so the blocks get that much smaller. It takes video memory: about 250 MB at 4x, 1 GB at 8x. Applies at the next start | `AC_SHADOW_SCALE=2`, `4` or `8` |
-| **This menu: size** (in the game only: **F1**, the last box) | 100% | The size of the in-game menu's text and window, and of the HUD layout page, 60% to 160%. Applies when the slider is let go; saved as `menu_size` | `AC_MENU_SIZE=60` to `160` |
+| **This menu: size** (in the game only: **F1**, the last tab) | 100% | The size of the in-game menu's text and window, and of the HUD layout page, 60% to 160%. Applies when the slider is let go; saved as `menu_size` | `AC_MENU_SIZE=60` to `160` |
 | **Frame rate: size** (in the game only: **F1**, under Frame rate display) | 100% | The size of the frame rate counter and of the detailed panel, 50% to 200%. Applies at once; saved as `fps_size` | `AC_FPS_SIZE=50` to `200` |
 | **Ultrawide: HUD at the screen's edges** **F1** | Off | With a render resolution wider than 16:9, the HUD's side panels (health, Legion, minimap, objectives, tutorials) move to the left and right edges of the screen instead of staying in the middle 16:9 area. Markers over characters and targets, subtitles and menus stay where they are. In the game, **F2** opens the HUD layout (below) | `AC_HUD_EDGES=1` |
 | **HUD layout** (in the game only: **F2**, or the button under the option above in the F1 menu) | Each corner at the edge | With the option above on: for each corner's panels (top left, bottom left, top right, bottom right), how far they move toward the screen's edge (100% the edge, 0% their place on a 16:9 screen) and up or down (in 1/720ths of the height). Saved as `hud_layout` | `AC_HUD_LAYOUT=across,down/across,down/across,down/across,down` |
