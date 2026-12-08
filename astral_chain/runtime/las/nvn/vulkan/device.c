@@ -138,6 +138,7 @@ static void pick_device(void) {
 }
 
 static bool g_fault_ext;
+static int g_ll_kind;  // low latency: 0 none, 1 NVIDIA Reflex, 2 AMD Anti-Lag 2 (create_device)
 // After VK_ERROR_DEVICE_LOST: what the driver says faulted (VK_EXT_device_fault), into the log.
 void vk_device_fault_report(void) {
     static int once;
@@ -205,7 +206,27 @@ static void create_device(void) {
     const char *gpl_env = getenv("LARECOMP_GPL");
     bool gpl = has_ext(ep, ne, VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME) &&
                has_ext(ep, ne, VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME) && !(gpl_env && !atoi(gpl_env));
+    // Low latency (issue #58, latency section below): NVIDIA Reflex (VK_NV_low_latency2, with present ids) or AMD
+    // Anti-Lag 2 (VK_AMD_anti_lag), whichever the driver offers. AC_LOW_LATENCY_EXT=0: neither is turned on.
+    const char *ll_env = getenv("AC_LOW_LATENCY_EXT");
+    bool ll_allowed = !(ll_env && !atoi(ll_env));
+    bool ll_nv = ll_allowed && has_ext(ep, ne, VK_NV_LOW_LATENCY_2_EXTENSION_NAME) && has_ext(ep, ne, VK_KHR_PRESENT_ID_EXTENSION_NAME);
+    bool ll_amd = ll_allowed && !ll_nv && has_ext(ep, ne, VK_AMD_ANTI_LAG_EXTENSION_NAME);
     free(ep);
+    VkPhysicalDevicePresentIdFeaturesKHR pidhave = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR};
+    VkPhysicalDeviceAntiLagFeaturesAMD alhave = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ANTI_LAG_FEATURES_AMD};
+    if (ll_nv || ll_amd) {
+        VkPhysicalDeviceFeatures2 h2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
+                                        .pNext = ll_nv ? (void *)&pidhave : (void *)&alhave};
+        vkGetPhysicalDeviceFeatures2(g_vk.phys, &h2);
+        ll_nv = ll_nv && pidhave.presentId;
+        ll_amd = ll_amd && alhave.antiLag;
+    }
+    if (ll_nv) { ext[n_ext++] = VK_KHR_PRESENT_ID_EXTENSION_NAME; ext[n_ext++] = VK_NV_LOW_LATENCY_2_EXTENSION_NAME; }
+    if (ll_amd) ext[n_ext++] = VK_AMD_ANTI_LAG_EXTENSION_NAME;
+    g_ll_kind = ll_nv ? 1 : ll_amd ? 2 : 0;
+    LOG("[latency] %s\n", ll_nv ? "NVIDIA Reflex available (VK_NV_low_latency2)" : ll_amd ? "AMD Anti-Lag 2 available (VK_AMD_anti_lag)"
+                         : ll_allowed ? "no low latency extension in this driver" : "low latency extensions off (AC_LOW_LATENCY_EXT=0)");
 
     // features the backend relies on (all present on current desktop drivers)
     VkPhysicalDeviceRobustness2FeaturesEXT r2have = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT};
@@ -263,6 +284,12 @@ static void create_device(void) {
     VkPhysicalDeviceGraphicsPipelineLibraryFeaturesEXT gplf = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_FEATURES_EXT,
                                                               .graphicsPipelineLibrary = VK_TRUE, .pNext = f.pNext};
     if (gpl) f.pNext = &gplf;
+    VkPhysicalDevicePresentIdFeaturesKHR pidf = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR,
+                                                 .presentId = VK_TRUE, .pNext = f.pNext};
+    VkPhysicalDeviceAntiLagFeaturesAMD alf = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ANTI_LAG_FEATURES_AMD,
+                                              .antiLag = VK_TRUE, .pNext = f.pNext};
+    if (ll_nv) f.pNext = &pidf;
+    else if (ll_amd) f.pNext = &alf;
     VkPhysicalDeviceFeatures *b = &f.features, *h = &have.features;
     b->independentBlend = h->independentBlend;
     b->dualSrcBlend = h->dualSrcBlend;
@@ -292,6 +319,8 @@ static void create_device(void) {
                              .pQueueCreateInfos = &qi, .enabledExtensionCount = n_ext, .ppEnabledExtensionNames = ext};
     VK_CHECK(vkCreateDevice(g_vk.phys, &di, NULL, &g_vk.dev));
     vkGetDeviceQueue(g_vk.dev, g_vk.qfam, 0, &g_vk.queue);
+    void ll_init_device(void);
+    ll_init_device();
 
     VmaAllocatorCreateInfo ai = {.physicalDevice = g_vk.phys, .device = g_vk.dev, .instance = g_vk.inst,
                                  .vulkanApiVersion = VK_API_VERSION_1_3,
@@ -363,6 +392,156 @@ static void vk_pipeline_cache_save_async(void) {
     else atomic_store(&pcache_saving, 0);
 }
 
+// ================================================================== low latency (issue #58)
+// NVIDIA Reflex (VK_NV_low_latency2) or AMD Anti-Lag 2 (VK_AMD_anti_lag). Where the GPU is the limit, the game runs
+// ahead of it (window images in flight, the game's own fences) and what was pressed waits in that queue. Both make the
+// presenting game thread wait after a present until the driver judges the next frame can start just in time
+// (vk_latency_sleep, from nvnQueuePresentTexture), so input is read later and shown sooner. Where the processor is the
+// limit, or at 60 fps with the GPU idle part of the time, there is no queue and little changes.
+// AC_LOW_LATENCY: 0 off (default), 1 on, 2 on + boost (NVIDIA: the GPU's clocks are kept up); live from the menu.
+// Frames are numbered by the sleeps (ll_sim_id): a present carries the number of the frame the game made since the
+// last sleep (vk_latency_present_id), submissions the number of the frame they render (ll_render_id).
+extern volatile int ac_low_latency;  // (live_settings.h)
+// The swapchain handle: the presenting thread replaces it, the game's thread sleeps on it (they differ with
+// AC_ASYNC_SUBMIT).
+static pthread_mutex_t ll_lock = PTHREAD_MUTEX_INITIALIZER;
+static VkSemaphore ll_sem;
+static uint64_t ll_sem_value;
+static _Atomic uint64_t ll_sim_id = 1, ll_render_id;
+static uint64_t ll_present_next, ll_present_cur;  // (presenting thread)
+static int ll_mode_set = -1;                     // the mode the driver has (-1: none given since the swapchain was made)
+static int ll_timeouts;
+static volatile float ll_latency_ms;             // NVIDIA: frame start to GPU done, recent average (0: none yet)
+static PFN_vkSetLatencySleepModeNV p_sleep_mode;
+static PFN_vkLatencySleepNV p_sleep;
+static PFN_vkSetLatencyMarkerNV p_marker;
+static PFN_vkGetLatencyTimingsNV p_timings;
+static PFN_vkAntiLagUpdateAMD p_antilag;
+
+static int ll_mode(void) {
+    int m = ac_low_latency;
+    if (m < 0) {
+        const char *e = getenv("AC_LOW_LATENCY");
+        m = e && !strcmp(e, "2") ? 2 : e && !strcmp(e, "1") ? 1 : 0;
+        ac_low_latency = m;
+    }
+    return m < 0 || m > 2 ? 0 : m;
+}
+
+void ll_init_device(void) {
+    if (g_ll_kind == 1) {
+        p_sleep_mode = (PFN_vkSetLatencySleepModeNV)vkGetDeviceProcAddr(g_vk.dev, "vkSetLatencySleepModeNV");
+        p_sleep = (PFN_vkLatencySleepNV)vkGetDeviceProcAddr(g_vk.dev, "vkLatencySleepNV");
+        p_marker = (PFN_vkSetLatencyMarkerNV)vkGetDeviceProcAddr(g_vk.dev, "vkSetLatencyMarkerNV");
+        p_timings = (PFN_vkGetLatencyTimingsNV)vkGetDeviceProcAddr(g_vk.dev, "vkGetLatencyTimingsNV");
+        VkSemaphoreTypeCreateInfo st = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO,
+                                        .semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE, .initialValue = 0};
+        VkSemaphoreCreateInfo si = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, .pNext = &st};
+        if (!p_sleep_mode || !p_sleep || !p_marker || !p_timings || vkCreateSemaphore(g_vk.dev, &si, NULL, &ll_sem) != VK_SUCCESS) {
+            LOG("[latency] the driver lists VK_NV_low_latency2 but its functions are missing: off\n");
+            g_ll_kind = 0;
+        }
+    } else if (g_ll_kind == 2) {
+        p_antilag = (PFN_vkAntiLagUpdateAMD)vkGetDeviceProcAddr(g_vk.dev, "vkAntiLagUpdateAMD");
+        if (!p_antilag) { LOG("[latency] the driver lists VK_AMD_anti_lag but not vkAntiLagUpdateAMD: off\n"); g_ll_kind = 0; }
+    }
+    if (g_ll_kind) LOG("[latency] mode at start: %s\n", (const char *[]){"off", "on", "on + boost"}[ll_mode()]);
+}
+
+static void ll_marker(uint64_t id, VkLatencyMarkerNV m) {
+    if (g_ll_kind != 1 || !id || !g_vk.swapchain) return;
+    VkSetLatencyMarkerInfoNV mi = {.sType = VK_STRUCTURE_TYPE_SET_LATENCY_MARKER_INFO_NV, .presentID = id, .marker = m};
+    p_marker(g_vk.dev, g_vk.swapchain, &mi);
+}
+
+// The game's presenting thread, after each present and its 60 Hz pacing (nvnQueuePresentTexture): the next frame starts.
+void vk_latency_sleep(void) {
+    if (!g_ll_kind) return;
+    int mode = ll_mode();
+    uint64_t id = atomic_fetch_add(&ll_sim_id, 1) + 1;
+    if (g_ll_kind == 2) {  // (the call itself waits)
+        if (mode == ll_mode_set && !mode) return;
+        VkAntiLagPresentationInfoAMD pi = {.sType = VK_STRUCTURE_TYPE_ANTI_LAG_PRESENTATION_INFO_AMD,
+                                           .stage = VK_ANTI_LAG_STAGE_INPUT_AMD, .frameIndex = id};
+        VkAntiLagDataAMD d = {.sType = VK_STRUCTURE_TYPE_ANTI_LAG_DATA_AMD, .mode = mode ? VK_ANTI_LAG_MODE_ON_AMD : VK_ANTI_LAG_MODE_OFF_AMD,
+                              .pPresentationInfo = mode ? &pi : NULL};
+        p_antilag(g_vk.dev, &d);
+        if (mode != ll_mode_set) { ll_mode_set = mode; LOG("[latency] AMD Anti-Lag 2 %s\n", mode ? "on" : "off"); }
+        return;
+    }
+    uint64_t wait = 0;
+    pthread_mutex_lock(&ll_lock);
+    if (g_vk.swapchain) {
+        if (mode != ll_mode_set) {
+            VkLatencySleepModeInfoNV mi = {.sType = VK_STRUCTURE_TYPE_LATENCY_SLEEP_MODE_INFO_NV, .lowLatencyMode = mode > 0,
+                                           .lowLatencyBoost = mode == 2};
+            VkResult r = p_sleep_mode(g_vk.dev, g_vk.swapchain, &mi);
+            ll_mode_set = mode;
+            LOG("[latency] NVIDIA Reflex %s%s\n", (const char *[]){"off", "on", "on + boost"}[mode], r == VK_SUCCESS ? "" : " (refused)");
+        }
+        if (mode && ll_timeouts < 20) {
+            VkLatencySleepInfoNV si = {.sType = VK_STRUCTURE_TYPE_LATENCY_SLEEP_INFO_NV, .signalSemaphore = ll_sem, .value = ++ll_sem_value};
+            if (p_sleep(g_vk.dev, g_vk.swapchain, &si) == VK_SUCCESS) wait = ll_sem_value;
+        }
+    }
+    pthread_mutex_unlock(&ll_lock);
+    if (wait) {
+        VkSemaphoreWaitInfo wi = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, .semaphoreCount = 1, .pSemaphores = &ll_sem,
+                                  .pValues = &wait};
+        if (vkWaitSemaphores(g_vk.dev, &wi, 100000000ull) == VK_TIMEOUT && ++ll_timeouts == 20)
+            LOG("[latency] the driver's sleep ran past 100 ms 20 times: no more sleeps this session\n");
+    }
+    pthread_mutex_lock(&ll_lock);
+    ll_marker(id, VK_LATENCY_MARKER_SIMULATION_START_NV);
+    ll_marker(id, VK_LATENCY_MARKER_INPUT_SAMPLE_NV);
+    pthread_mutex_unlock(&ll_lock);
+}
+
+// nvnQueuePresentTexture: the number of the frame the game made (vk_latency_frame), for the next backend_present.
+uint64_t vk_latency_frame(void) { return atomic_load(&ll_sim_id); }
+void vk_latency_present_id(uint64_t id) { ll_present_next = id; }
+// (exec.c vk_submit_extra) the frame a submission renders; 0: none
+uint64_t vk_latency_submit_id(void) { return g_ll_kind == 1 ? atomic_load(&ll_render_id) : 0; }
+
+// NVIDIA: the driver's timings of recent frames (every 2 s, presenting thread): frame start to GPU done.
+static void ll_timings(void) {
+    static uint64_t last;
+    uint64_t now = plat_now_ns();
+    if (g_ll_kind != 1 || !g_vk.swapchain || now - last < 2000000000ull) return;
+    last = now;
+    static VkLatencyTimingsFrameReportNV r[64];
+    for (int i = 0; i < 64; i++) r[i] = (VkLatencyTimingsFrameReportNV){.sType = VK_STRUCTURE_TYPE_LATENCY_TIMINGS_FRAME_REPORT_NV};
+    VkGetLatencyMarkerInfoNV gi = {.sType = VK_STRUCTURE_TYPE_GET_LATENCY_MARKER_INFO_NV, .timingCount = 64, .pTimings = r};
+    pthread_mutex_lock(&ll_lock);
+    p_timings(g_vk.dev, g_vk.swapchain, &gi);
+    pthread_mutex_unlock(&ll_lock);
+    double sum = 0, gpu = 0, to_present = 0;
+    int n = 0;
+    for (uint32_t i = 0; i < gi.timingCount && i < 64; i++)
+        if (r[i].simStartTimeUs && r[i].gpuRenderEndTimeUs > r[i].simStartTimeUs && r[i].gpuRenderEndTimeUs - r[i].simStartTimeUs < 1000000 &&
+            r[i].presentStartTimeUs >= r[i].simStartTimeUs) {
+            sum += (double)(r[i].gpuRenderEndTimeUs - r[i].simStartTimeUs);
+            to_present += (double)(r[i].presentStartTimeUs - r[i].simStartTimeUs);
+            if (r[i].gpuRenderEndTimeUs > r[i].gpuRenderStartTimeUs && r[i].gpuRenderStartTimeUs) gpu += (double)(r[i].gpuRenderEndTimeUs - r[i].gpuRenderStartTimeUs);
+            n++;
+        }
+    if (!n) return;
+    ll_latency_ms = (float)(sum / n / 1000.0);
+    LOG("[latency] Reflex %s: frame start to GPU done %.1f ms (to its present %.1f ms; GPU busy %.1f ms; %d frames)\n",
+        (const char *[]){"off", "on", "on + boost"}[ll_mode()], sum / n / 1000.0, to_present / n / 1000.0, gpu / n / 1000.0, n);
+}
+
+// (the performance overlay, las/menu.cpp)
+const char *vk_latency_status(char *buf, int n) {
+    int mode = ll_mode();
+    static const char *const mn[] = {"off", "on", "on + boost"};
+    if (!g_ll_kind) snprintf(buf, n, "not available");
+    else if (g_ll_kind == 2) snprintf(buf, n, "Anti-Lag 2 %s", mode ? "on" : "off");
+    else if (ll_latency_ms > 0) snprintf(buf, n, "Reflex %s, %.1f ms", mn[mode], ll_latency_ms);
+    else snprintf(buf, n, "Reflex %s", mn[mode]);
+    return buf;
+}
+
 // ================================================================== swapchain
 static const char *g_present_mode_name = "";  // (the performance overlay, las/menu.cpp)
 static VkPresentModeKHR present_mode(void) {
@@ -411,16 +590,22 @@ static void create_swapchain(void) {
     if (caps.maxImageCount && count > caps.maxImageCount) count = caps.maxImageCount;
     if (count > 8) count = 8;
     VkSwapchainKHR old = g_vk.swapchain;
+    VkSwapchainLatencyCreateInfoNV lci = {.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_LATENCY_CREATE_INFO_NV, .latencyModeEnable = VK_TRUE};
     VkSwapchainCreateInfoKHR ci = {
+        .pNext = g_ll_kind == 1 ? &lci : NULL,
         .sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR, .surface = g_vk.surface, .minImageCount = count,
         .imageFormat = sf.format, .imageColorSpace = sf.colorSpace, .imageExtent = ext, .imageArrayLayers = 1,
         .imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
         .imageSharingMode = VK_SHARING_MODE_EXCLUSIVE, .preTransform = caps.currentTransform,
         .compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR, .presentMode = present_mode(), .clipped = VK_TRUE,
         .oldSwapchain = old};
-    VK_CHECK(vkCreateSwapchainKHR(g_vk.dev, &ci, NULL, &g_vk.swapchain));
+    pthread_mutex_lock(&ll_lock);  // (the game's thread may be about to sleep on the old one: vk_latency_sleep)
+    VkResult cr = vkCreateSwapchainKHR(g_vk.dev, &ci, NULL, &g_vk.swapchain);
+    if (g_ll_kind == 1) ll_mode_set = -1;  // (a new swapchain starts with the mode off)
+    pthread_mutex_unlock(&ll_lock);
+    VK_CHECK(cr);
     for (uint32_t i = 0; i < g_vk.sc_count; i++) vkDestroyImageView(g_vk.dev, g_vk.sc_views[i], NULL);
-    if (old) vkDestroySwapchainKHR(g_vk.dev, old, NULL);
+    if (old) { pthread_mutex_lock(&ll_lock); vkDestroySwapchainKHR(g_vk.dev, old, NULL); pthread_mutex_unlock(&ll_lock); }
     g_vk.sc_format = sf.format;
     g_vk.sc_extent = ext;
     vk_hdr_swapchain(hdr10);
@@ -554,9 +739,28 @@ void vk_frame_end(const char *shot_path) {
     if (!done_sem[img]) done_sem[img] = binary_semaphore();
     uint64_t seq = vk_pending_seq();
     vk_submit_extra(cur_frame.acquired, done_sem[img], VK_NULL_HANDLE);
+    // low latency: the frame's number (vk_latency_present_id), its present marked for the driver
+    uint64_t lid = ll_present_cur;
+    ll_present_cur = 0;
+    VkPresentIdKHR pid = {.sType = VK_STRUCTURE_TYPE_PRESENT_ID_KHR, .swapchainCount = 1, .pPresentIds = &lid};
+    if (lid) {
+        ll_marker(lid, VK_LATENCY_MARKER_RENDERSUBMIT_END_NV);
+        ll_marker(lid, VK_LATENCY_MARKER_PRESENT_START_NV);
+        if (g_ll_kind == 2 && ll_mode()) {
+            VkAntiLagPresentationInfoAMD api = {.sType = VK_STRUCTURE_TYPE_ANTI_LAG_PRESENTATION_INFO_AMD,
+                                                .stage = VK_ANTI_LAG_STAGE_PRESENT_AMD, .frameIndex = lid};
+            VkAntiLagDataAMD d = {.sType = VK_STRUCTURE_TYPE_ANTI_LAG_DATA_AMD, .mode = VK_ANTI_LAG_MODE_ON_AMD, .pPresentationInfo = &api};
+            p_antilag(g_vk.dev, &d);
+        }
+    }
     VkPresentInfoKHR pi = {.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, .waitSemaphoreCount = 1, .pWaitSemaphores = &done_sem[img],
-                           .swapchainCount = 1, .pSwapchains = &g_vk.swapchain, .pImageIndices = &img};
+                           .swapchainCount = 1, .pSwapchains = &g_vk.swapchain, .pImageIndices = &img,
+                           .pNext = lid && g_ll_kind == 1 ? &pid : NULL};
     VkResult r = vkQueuePresentKHR(g_vk.queue, &pi);
+    if (lid) {
+        ll_marker(lid, VK_LATENCY_MARKER_PRESENT_END_NV);
+        atomic_store(&ll_render_id, lid + 1);  // (later submissions render the next frame)
+    }
     if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR) recreate_swapchain();
     cur_frame.ok = false;
     if (shot_path) {
@@ -697,6 +901,12 @@ void backend_represent(void) {
 
 void backend_present(NvnTexture *t) {
     g_last_presented = t;
+    ll_present_cur = ll_present_next;  // (low latency: 0 for a repeat, backend_represent)
+    ll_present_next = 0;
+    if (ll_present_cur) {
+        ll_marker(ll_present_cur, VK_LATENCY_MARKER_SIMULATION_END_NV);
+        ll_marker(ll_present_cur, VK_LATENCY_MARKER_RENDERSUBMIT_START_NV);
+    }
     TexBackend *b = vk_tex(t, true);
     b->presented = true;
     vk_end_pass();
@@ -757,8 +967,10 @@ void backend_present(NvnTexture *t) {
         bool shot = win_shot && (long)total_frames + 1 == win_shot;
         vk_frame_end(shot ? "window.png" : NULL);
         vk_hdr_after_present();
+        ll_timings();
     } else {
         renderer_submit();
+        ll_present_cur = 0;
     }
     extern void vk_prof_frame(uint64_t frame, uint64_t present_ns);
     vk_prof_frame(total_frames, SDL_GetTicksNS() - t0);

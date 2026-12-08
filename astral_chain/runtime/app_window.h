@@ -132,6 +132,7 @@ void ac_setting_apply(const char *key,const char *value) {
  else if(!strcmp(key,"fsr_sharpness")) {float s=(float)atof(value);if(s>=0 && s<=2) ac_fsr_sharpness=s;}
  else if(!strcmp(key,"temporal_sharpness")) {float s=(float)atof(value);if(s>=0 && s<=1) ac_temporal_sharpness=s;}
  else if(!strcmp(key,"uncapped")) ac_uncapped=on;
+ else if(!strcmp(key,"low_latency")) {int m=value ? atoi(value) : 0;ac_low_latency=m>=0 && m<=2 ? m : 0;}
  else if(!strncmp(key,"gain_",5)) {
   int g=value ? atoi(value) : 0;g=g<-30 ? -30 : g>10 ? 10 : g;
   for(int i=0;i<6;i++) if(ac_gain_keys[i] && !strcmp(key,ac_gain_keys[i])) ac_speaker_gain[i]=g;

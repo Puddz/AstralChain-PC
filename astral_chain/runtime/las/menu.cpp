@@ -61,6 +61,7 @@ void vk_perf_sizes(int *win_w, int *win_h, int *img_w, int *img_h);
 const char *vk_perf_gpu_name(void);
 int vk_perf_luid(uint32_t *hi, uint32_t *lo);
 const char *vk_perf_present_mode(void);
+const char *vk_latency_status(char *buf, int n);  // (nvn/vulkan/device.c: NVIDIA Reflex / AMD Anti-Lag 2, issue #58)
 extern volatile unsigned long long ac_title_video_tick;  // (romfs_storage.h: last read of a title-screen video)
 void ac_setting_apply(const char *key, const char *value);
 int ac_fullscreen_state(void);
@@ -115,6 +116,11 @@ std::vector<Opt> opts = {
      CHOICE, "1", "1|The game's own (default);2|2x;4|4x;8|8x (1 GB of video memory)", 0, 0, false},
     {"present", "Picture", "Presentation mode", "Mailbox: no tearing. Vsync: waits for the display. Immediate: tearing, lowest latency.",
      CHOICE, "mailbox", "mailbox|Mailbox (default);fifo|Vsync (FIFO);immediate|Immediate", 0, 0, false},
+    {"low_latency", "Picture", "Low latency mode (experimental)",
+     "NVIDIA Reflex or AMD Anti-Lag 2, whichever your GPU's driver offers: the game no longer runs ahead of the GPU, so "
+     "what you press shows sooner. Helps where the GPU is the limit; at a steady 60 fps with GPU time to spare it "
+     "changes little. Boost (NVIDIA): the GPU's clocks are kept up. The detailed frame rate display shows it.",
+     CHOICE, "0", "0|Off (default);1|On;2|On + boost", 0, 0, true},
     {"temporal", "Anti-aliasing and upscaling (experimental)", "Method",
      "The game's own: SMAA. DLSS (NVIDIA RTX) and FSR draw the 3D scene smaller (the quality below) and rebuild it at the "
      "render resolution from several frames; the HUD stays at the render resolution. FSR 4 on Radeon GPUs that have it, "
@@ -205,6 +211,7 @@ void read_session() {
         else if (k == "temporal_sharpness") { std::string e = env("AC_TEMPORAL_SHARPNESS"); if (!e.empty()) v = e; }
         else if (k == "present") { std::string e = env("LARECOMP_VK_PRESENT"); if (!e.empty()) v = e; }
         else if (k == "uncapped") v = env("AC_UNCAPPED") == "1" ? "1" : "0";
+        else if (k == "low_latency") { std::string e = env("AC_LOW_LATENCY"); v = e == "1" || e == "2" ? e : "0"; }
         else if (k == "cutscene_fps_30") v = env("AC_CUTSCENE_FPS") == "30" ? "1" : "0";
         else if (k == "ignore_focus") { std::string e = env("AC_IGNORE_FOCUS"); v = !e.empty() && e != "0" ? "1" : "0"; }
         else if (k == "async_submit") v = env("AC_ASYNC_SUBMIT") == "1" ? "1" : "0";
@@ -1537,6 +1544,7 @@ void draw_fps_detailed(float w, float h) {
         if (unc < 0) unc = env("AC_UNCAPPED") == "1";
         row(lav, "Frame limit", unc ? "uncapped (cutscenes 60)" : "60 FPS");
         row(lav, "Presentation", vk_perf_present_mode());
+        row(lav, "Low latency", vk_latency_status(a, 48));
       }
         ImGui::EndTable();
     }
