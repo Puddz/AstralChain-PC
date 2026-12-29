@@ -2,6 +2,13 @@
 
 Fixes marked *not yet confirmed* were tested in scripted runs, but not yet confirmed in play.
 
+**2026-12-29**
+
+- **Ultrawide button guide animation** (issue #53, *not yet confirmed in play*). The translucent strip now sweeps
+  across the guide with the HUD centred or at the screen's edges. The previous fix moved the strip with the guide
+  but clipped it out of view. The heading, rows and sweep now all follow the bottom-right F2 settings. Checked at
+  5760×1080 on the reporter's File 1, chapter 2 save state, including a custom layout at 80% size.
+
 **2026-12-08**
 
 - **Tabs in the settings, and clearer lines between them** (issue #43): the launcher's Settings window and the in-game
