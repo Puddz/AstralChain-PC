@@ -128,6 +128,7 @@ def tool_digest() -> str:
     """Identity of shader_precompile.exe: its sources and the translator patches."""
     digest = hashlib.sha256()
     for path in TOOL_SOURCES + (PROJECT/'astral_chain'/'shader_build.py', RUNTIME/'las'/'las_compat.h',
+                                RUNTIME/'las'/'maxwell_ext.h', RUNTIME/'las'/'gmem.h',
                                 LASRECOMP/'runtime'/'nvn'/'maxwell'/'translate.c'):
         digest.update(path.read_bytes())
     return digest.hexdigest()[:16]

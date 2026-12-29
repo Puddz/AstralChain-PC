@@ -12,6 +12,7 @@
 #include <sys/stat.h>
 
 #include "../../kernel.h"
+#include "../../gmem.h"
 #include "shaders.h"
 #include "vk.h"
 #include "../renderer.h"
@@ -139,12 +140,23 @@ uint64_t vk_pending_seq(void) { return submit_seq + 1; }
 static _Atomic uint64_t hang_submitted;
 static void *hang_watch(void *arg) {
     int64_t ms = (int64_t)(intptr_t)arg;
-    uint64_t last = 0, since = SDL_GetTicksNS();
+    uint64_t oldest = 0, since = 0;
     for (;;) {
         SDL_Delay(50);
-        uint64_t done = vk_completed_seq(), now = SDL_GetTicksNS();
-        if (done >= atomic_load(&hang_submitted) || done != last) { last = done; since = now; continue; }
+        // Time only observed pending work. A long gap between polls while idle
+        // must not be charged to a submission that just arrived.
+        uint64_t submitted = atomic_load(&hang_submitted), done;
+        VK_CHECK(vkGetSemaphoreCounterValue(g_vk.dev, g_vk.timeline, &done));
+        if (done >= submitted) { oldest = 0; continue; }
+        uint64_t now = SDL_GetTicksNS();
+        if (oldest != done + 1) { oldest = done + 1; since = now; continue; }
         if (now - since < (uint64_t)ms * 1000000ull) continue;
+        // Confirm the oldest outstanding submission is still pending. The
+        // watchdog may have been descheduled since sampling the counter.
+        VkSemaphoreWaitInfo wi = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, .semaphoreCount = 1,
+                                  .pSemaphores = &g_vk.timeline, .pValues = &oldest};
+        VkResult r = vkWaitSemaphores(g_vk.dev, &wi, 0);
+        if (r != VK_TIMEOUT) { VK_CHECK(r); continue; }
         LOG("[vk] SAFETY STOP: GPU made no progress for %lld ms (submission %llu pending, %llu done); exiting before a "
             "driver reset\n", (long long)ms, (unsigned long long)atomic_load(&hang_submitted), (unsigned long long)done);
         fflush(NULL);
@@ -2920,34 +2932,38 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
     return ubo_span(guest_copy(r.addr, size), size);
 }
 
-// Global memory (shader LDG/STG, maxwell_gmem_base = HEAP_BASE): the guest heap imported as a GPU buffer
-// (VK_EXT_external_memory_host), zero-copy like metal.m's g_guest_buffer, so compute results land in guest
-// memory. The import pins its pages, so it covers only the heap the game set up (SetHeapSize), made on first use.
-// LARECOMP_VK_NO_GMEM=1: no import, reads return zero.
-static VkBuffer gmem_buf;
-static VkDeviceMemory gmem_mem;
+// Global memory (LDG/STG): split the committed guest heap into two storage buffers.
+// Each part is a VMA mirror by default or a pinned host import when explicitly enabled.
+typedef struct { VkBuffer buf; VkDeviceMemory mem; VmaAllocation alloc; } HeapPart;
+static HeapPart heap_parts[2];
 static uint64_t gmem_size;
+_Static_assert(HEAP_MAX <= 2ull * GMEM_SPLIT, "heap exceeds both shader bindings");
 
-static bool gmem_import(uint64_t size) {
+static void gmem_free(HeapPart parts[2]) {
+    for (int i = 0; i < 2; i++) {
+        HeapPart *p = &parts[i];
+        if (p->alloc) vmaDestroyBuffer(g_vk.vma, p->buf, p->alloc);
+        else if (p->buf) { vkDestroyBuffer(g_vk.dev, p->buf, NULL); vkFreeMemory(g_vk.dev, p->mem, NULL); }
+        *p = (HeapPart){0};
+    }
+}
+
+static bool gmem_import(HeapPart *part, uint64_t base, uint64_t size) {
     PFN_vkGetMemoryHostPointerPropertiesEXT props =
         (PFN_vkGetMemoryHostPointerPropertiesEXT)vkGetDeviceProcAddr(g_vk.dev, "vkGetMemoryHostPointerPropertiesEXT");
     VkMemoryHostPointerPropertiesEXT mp = {.sType = VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT};
-    VkResult pr = props ? props(g_vk.dev, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, (void *)(uintptr_t)HEAP_BASE, &mp) : VK_ERROR_EXTENSION_NOT_PRESENT;
+    VkResult pr = props ? props(g_vk.dev, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, (void *)(uintptr_t)base, &mp) : VK_ERROR_EXTENSION_NOT_PRESENT;
     if (pr != VK_SUCCESS || !mp.memoryTypeBits) {
-        LOG("[vk] heap import: host pointer properties %d types %#x base %#llx\n", pr, mp.memoryTypeBits, (unsigned long long)HEAP_BASE);
+        LOG("[vk] heap import: host pointer properties %d types %#x base %#llx\n", pr, mp.memoryTypeBits, (unsigned long long)base);
         return false;
     }
     VkImportMemoryHostPointerInfoEXT imp = {.sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT,
                                             .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
-                                            .pHostPointer = (void *)(uintptr_t)HEAP_BASE};
+                                            .pHostPointer = (void *)(uintptr_t)base};
     VkMemoryAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .pNext = &imp, .allocationSize = size,
                                .memoryTypeIndex = (uint32_t)__builtin_ctz(mp.memoryTypeBits)};
     VkDeviceMemory mem;
-    // Astral Chain: no-access heap pages (stack/transfer-memory sources) are made pinnable for the import.
-    extern int nvn_heap_prepare_import(uint64_t size);
-    extern void nvn_heap_finish_import(int imported);
-    VkResult ar = nvn_heap_prepare_import(size) ? vkAllocateMemory(g_vk.dev, &ai, NULL, &mem) : VK_ERROR_MEMORY_MAP_FAILED;
-    nvn_heap_finish_import(ar == VK_SUCCESS);
+    VkResult ar = vkAllocateMemory(g_vk.dev, &ai, NULL, &mem);
     if (ar != VK_SUCCESS) {
         LOG("[vk] heap import: allocate %llu bytes type %u -> %d\n", (unsigned long long)size, ai.memoryTypeIndex, ar);
         return false;
@@ -2959,16 +2975,12 @@ static bool gmem_import(uint64_t size) {
                                       VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT};
     VkBuffer buf;
     if (vkCreateBuffer(g_vk.dev, &bi, NULL, &buf) != VK_SUCCESS) { vkFreeMemory(g_vk.dev, mem, NULL); return false; }
-    vkBindBufferMemory(g_vk.dev, buf, mem, 0);
-    if (gmem_buf) {  // the heap grew: the old import may still be in use by submitted work
-        vk_wait_seq(submit_seq);
-        vkDestroyBuffer(g_vk.dev, gmem_buf, NULL);
-        vkFreeMemory(g_vk.dev, gmem_mem, NULL);
+    if (vkBindBufferMemory(g_vk.dev, buf, mem, 0) != VK_SUCCESS) {
+        vkDestroyBuffer(g_vk.dev, buf, NULL);
+        vkFreeMemory(g_vk.dev, mem, NULL);
+        return false;
     }
-    gmem_buf = buf;
-    gmem_mem = mem;
-    gmem_size = size;
-    LOG("[vk] guest heap imported for shader global memory: %llu MB\n", (unsigned long long)(size >> 20));
+    *part = (HeapPart){.buf = buf, .mem = mem};
     return true;
 }
 
@@ -2984,9 +2996,8 @@ extern void nvn_heap_mirror_mark_all(uint64_t limit);
 extern void nvn_heap_mirror_clean(uint64_t addr, uint64_t size);
 extern void nvn_heap_mirror_interest(uint64_t addr, uint64_t size);
 extern int nvn_guest_readable(uint64_t addr, uint64_t size);
-static VmaAllocation gmem_alloc;  // non-null: gmem_buf is the mirror
 
-static bool gmem_mirror(uint64_t size) {
+static bool gmem_mirror(HeapPart *part, uint64_t size) {
     VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = size,
                              .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
                                       VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT};
@@ -3011,21 +3022,76 @@ static bool gmem_mirror(uint64_t size) {
     LOG("[vk] heap mirror in %s (memory type %u)%s\n",
         mp.memoryTypes[info.memoryType].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT ? "video memory" : "system memory",
         info.memoryType, in_ram ? " (AC_HEAP_IN_RAM=1)" : "");
-    if (gmem_buf) {  // the heap grew: the old mirror may still be in use by submitted work
-        vk_wait_seq(submit_seq);
-        if (gmem_alloc) vmaDestroyBuffer(g_vk.vma, gmem_buf, gmem_alloc);
-        else { vkDestroyBuffer(g_vk.dev, gmem_buf, NULL); vkFreeMemory(g_vk.dev, gmem_mem, NULL); }
-    }
-    gmem_buf = buf;
-    gmem_alloc = mem;
-    gmem_size = size;
-    nvn_heap_mirror_mark_all(size);  // the whole committed heap is copied in by the next sync
-    LOG("[vk] guest heap mirrored in device memory for shader global memory: %llu MB\n", (unsigned long long)(size >> 20));
+    *part = (HeapPart){.buf = buf, .alloc = mem};
     return true;
 }
 
+// Publish both bindings together. If a later allocation fails, keep the existing
+// heap intact and release the provisional buffers before restoring page protections.
+static bool gmem_resize(uint64_t size, bool import) {
+    extern int nvn_heap_prepare_import(uint64_t size);
+    extern void nvn_heap_finish_import(int imported);
+    HeapPart next[2] = {0};
+    bool ok = !import || nvn_heap_prepare_import(size);
+    for (int i = 0; ok && i < 2; i++) {
+        uint64_t off = (uint64_t)i * GMEM_SPLIT;
+        if (off >= size) break;
+        uint64_t len = size - off > GMEM_SPLIT ? GMEM_SPLIT : size - off;
+        ok = import ? gmem_import(&next[i], HEAP_BASE + off, len) : gmem_mirror(&next[i], len);
+    }
+    if (!ok) gmem_free(next);
+    if (import) nvn_heap_finish_import(ok);
+    if (!ok) return false;
+    if (heap_parts[0].buf) {
+        vk_wait_seq(submit_seq);
+        gmem_free(heap_parts);
+    }
+    memcpy(heap_parts, next, sizeof next);
+    gmem_size = size;
+    if (!import) nvn_heap_mirror_mark_all(size);
+    LOG("[vk] guest heap %s for shader global memory: %llu MB\n", import ? "imported" : "mirrored", (unsigned long long)(size >> 20));
+    return true;
+}
+
+// Resolve a contiguous binding. Ranges crossing the split use the copy path.
+static VkBuffer gmem_range(VkDeviceSize *offset, VkDeviceSize size) {
+    if (*offset >= GMEM_SPLIT) {
+        *offset -= GMEM_SPLIT;
+        return heap_parts[1].buf;
+    }
+    return size <= GMEM_SPLIT - *offset ? heap_parts[0].buf : VK_NULL_HANDLE;
+}
+
+// Keep consecutive regions in one command. A crossing region contributes a
+// prefix to the low buffer and a suffix to the high buffer in either direction.
+static void gmem_copy(VkCommandBuffer cb, VkBuffer other, bool upload, uint32_t count, const VkBufferCopy *regions) {
+    VkBufferCopy batch[64];
+    uint32_t n = 0;
+    VkBuffer buf = VK_NULL_HANDLE;
+    for (uint32_t i = 0; i < count; i++) {
+        VkBufferCopy r = regions[i];
+        while (r.size) {
+            VkDeviceSize off = upload ? r.dstOffset : r.srcOffset;
+            bool high = off >= GMEM_SPLIT;
+            VkBuffer next = heap_parts[high].buf;
+            if (n && (buf != next || n == 64)) {
+                vkCmdCopyBuffer(cb, upload ? other : buf, upload ? buf : other, n, batch);
+                n = 0;
+            }
+            buf = next;
+            VkDeviceSize len = !high && r.size > GMEM_SPLIT - off ? GMEM_SPLIT - off : r.size;
+            VkDeviceSize local = high ? off - GMEM_SPLIT : off;
+            batch[n++] = (VkBufferCopy){upload ? r.srcOffset : local, upload ? local : r.dstOffset, len};
+            r.srcOffset += len;
+            r.dstOffset += len;
+            r.size -= len;
+        }
+    }
+    if (n) vkCmdCopyBuffer(cb, upload ? other : buf, upload ? buf : other, n, batch);
+}
+
 static void gmem_sync(void) {
-    if (!gmem_buf || !gmem_alloc) return;
+    if (!heap_parts[0].alloc) return;
     static uint64_t pages[65536];
     VkCommandBuffer cb = VK_NULL_HANDLE;
     for (;;) {
@@ -3039,7 +3105,7 @@ static void gmem_sync(void) {
                 VkSpan sp = vk_transient(len, 16);
                 memcpy(sp.ptr, (const void *)(uintptr_t)addr, len);
                 VkBufferCopy cp = {sp.off, addr - HEAP_BASE, len};
-                vkCmdCopyBuffer(cb, sp.buf, gmem_buf, 1, &cp);
+                gmem_copy(cb, sp.buf, true, 1, &cp);
                 stat_mirror_bytes += len;
             }
             i = j;
@@ -3064,7 +3130,7 @@ static pthread_mutex_t lazy_lock;
 static GmemWb wb_pending[64], wb_flight[256];
 static int wb_npend, wb_nflight;
 static void gmem_wb_note(uint64_t addr, uint64_t size) {
-    if (!gmem_alloc || !size || addr < HEAP_BASE || addr - HEAP_BASE + size > gmem_size) return;
+    if (!heap_parts[0].alloc || !size || addr < HEAP_BASE || addr - HEAP_BASE + size > gmem_size) return;
     for (int i = 0; i < wb_npend; i++)
         if (wb_pending[i].addr == addr && wb_pending[i].size == size) return;
     if (wb_npend == 64) FATAL("heap mirror: more than 64 GPU-written ranges in one submission\n");
@@ -3082,7 +3148,7 @@ enum { WBB_MAX = 256 << 10 };  // (larger ranges: the page diff below, LARECOMP_
 static void gmem_wb_before(VkCommandBuffer cb, int stage) {
     static int on = -1;
     if (on < 0) { const char *e = getenv("AC_WB_MERGE"); on = !e || atoi(e) != 0; }
-    if (!on || !gmem_alloc) return;
+    if (!on || !heap_parts[0].alloc) return;
     bool any = false;
     for (int i = 0; i < 16; i++) {
         uint64_t a = st.sbuf[stage][i].addr, sz = st.sbuf[stage][i].size;
@@ -3099,7 +3165,7 @@ static void gmem_wb_before(VkCommandBuffer cb, int stage) {
         w.bptr = info.pMappedData;
         if (!any) { vk_full_barrier(cb); any = true; }  // (after the work before it that may have written the range)
         VkBufferCopy cp = {a - HEAP_BASE, 0, sz};
-        vkCmdCopyBuffer(cb, gmem_buf, w.bbuf, 1, &cp);
+        gmem_copy(cb, w.bbuf, false, 1, &cp);
         wb_pending[wb_npend++] = w;
     }
     if (any) vk_full_barrier(cb);
@@ -3265,11 +3331,13 @@ static void gmem_wb_record(VkCommandBuffer cb, uint64_t seq) {
         pthread_mutex_lock(&lazy_lock);
         for (int i = 0; i < wb_npend; i++) {
             GmemWb *w = &wb_pending[i];
-            WbDiff *d = w->size >= WBD_MIN && !(w->size & 3) && !(w->addr & 3) ? wbd_get(cb, w->addr, w->size, seq) : NULL;
+            VkDeviceSize src = w->addr - HEAP_BASE;
+            VkBuffer buf = gmem_range(&src, w->size);
+            WbDiff *d = buf && w->size >= WBD_MIN && !(w->size & 3) && !(w->addr & 3) ? wbd_get(cb, w->addr, w->size, seq) : NULL;
             if (!d) { wb_pending[k++] = *w; continue; }
-            uint64_t src = w->addr - HEAP_BASE, bound = src & ~(align - 1);
+            VkDeviceSize bound = src & ~(align - 1);
             VkDescriptorSet ds = vk_alloc_set(wbd_set_layout);
-            VkDescriptorBufferInfo bis[3] = {{gmem_buf, bound, src - bound + w->size}, {d->shadow, 0, w->size}, {d->host->buf, 0, w->size}};
+            VkDescriptorBufferInfo bis[3] = {{buf, bound, src - bound + w->size}, {d->shadow, 0, w->size}, {d->host->buf, 0, w->size}};
             VkWriteDescriptorSet wr[3];
             for (int j = 0; j < 3; j++)
                 wr[j] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = ds, .dstBinding = (uint32_t)j,
@@ -3324,7 +3392,7 @@ static void gmem_wb_record(VkCommandBuffer cb, uint64_t seq) {
         VK_CHECK(vmaCreateBuffer(g_vk.vma, &bi, &ai, &blk->buf, &blk->mem, &info));
         VkBufferCopy cps[64];
         for (int i = 0; i < wb_npend; i++) cps[i] = (VkBufferCopy){wb_pending[i].addr - HEAP_BASE, off[i], wb_pending[i].size};
-        vkCmdCopyBuffer(cb, gmem_buf, wb_scratch, (uint32_t)wb_npend, cps);
+        gmem_copy(cb, wb_scratch, false, (uint32_t)wb_npend, cps);
         VkMemoryBarrier2 tb = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2, .srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT,
                                .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT, .dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT,
                                .dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT};
@@ -3355,7 +3423,7 @@ static void gmem_wb_record(VkCommandBuffer cb, uint64_t seq) {
         w->blk = NULL;
         w->seq = seq;
         VkBufferCopy cp = {w->addr - HEAP_BASE, 0, w->size};
-        vkCmdCopyBuffer(cb, gmem_buf, w->buf, 1, &cp);
+        gmem_copy(cb, w->buf, false, 1, &cp);
         pthread_mutex_lock(&lazy_lock);  // (fence polls on guest threads apply wb_flight)
         if (wb_nflight == 256) FATAL("heap mirror: too many GPU write-backs in flight\n");
         wb_flight[wb_nflight++] = *w;
@@ -3585,7 +3653,7 @@ void vk_ss_quiesce(void) {
     if (lazy_n) LOG("[ss] %d lazy write-backs left\n", lazy_n);
 }
 
-static VkDescriptorBufferInfo gmem_info(void) {
+static VkDescriptorBufferInfo gmem_info(bool high) {
     static int off = -1;
     // Astral Chain: the device-local mirror by default. The host-pointer import (AC_VK_HEAP_IMPORT=1) made the
     // NVIDIA driver log bursts of GPU faults (nvlddmkm 153) and the machine bug-checked (0x119, 2026-10-19).
@@ -3594,11 +3662,14 @@ static VkDescriptorBufferInfo gmem_info(void) {
     if (off < 0) off = getenv("LARECOMP_VK_NO_GMEM") != NULL;
     uint64_t want = (kernel_heap_size() + 0xFFFF) & ~0xFFFFull;
     if (want > HEAP_MAX) want = HEAP_MAX;
-    if (!off && want > gmem_size && !(import ? gmem_import(want) : gmem_mirror(want))) {
+    if (!off && want > gmem_size && !gmem_resize(want, import)) {
         LOG("[vk] guest heap for shader global memory unavailable (%llu MB): reads return zero\n", (unsigned long long)(want >> 20));
         off = 1;
     }
-    if (gmem_buf) return (VkDescriptorBufferInfo){gmem_buf, 0, gmem_size};
+    if (heap_parts[high].buf) {
+        uint64_t len = high ? gmem_size - GMEM_SPLIT : gmem_size;
+        return (VkDescriptorBufferInfo){heap_parts[high].buf, 0, len > GMEM_SPLIT ? GMEM_SPLIT : len};
+    }
     static uint32_t zero[1024];
     VkSpan s = vk_transient_copy(zero, sizeof zero, 256);
     return (VkDescriptorBufferInfo){s.buf, s.off, sizeof zero};
@@ -3635,9 +3706,9 @@ static void gfast_prepare(VkCommandBuffer cb) {
     if (on < 0) { const char *e = getenv("LARECOMP_VK_GMEM_FAST"); on = !e || atoi(e) != 0; }
     memset(gmap_tab, 0, sizeof gmap_tab);
     gfast_n = 0;
-    gmem_info();  // (the heap import, made on first use)
+    gmem_info(false);  // (the heap import, made on first use)
     gfast_info();
-    if (!on || !gmem_buf) return;
+    if (!on || !heap_parts[0].buf) return;
     struct { uint64_t lo, hi; } r[16];
     int n = 0;
     for (int i = 0; i < 16; i++) {  // heap offsets of the bound storage buffers, 256-aligned
@@ -3674,7 +3745,7 @@ static void gfast_prepare(VkCommandBuffer cb) {
             LOG("\n");
         }
     }
-    vkCmdCopyBuffer(cb, gmem_buf, gfast_buf, (uint32_t)m, cp);
+    gmem_copy(cb, gfast_buf, false, (uint32_t)m, cp);
     vk_full_barrier(cb);
     gmap_tab[GMAP_MAX * 4] = (uint32_t)m;
     memcpy(gfast_cp, cp, (size_t)m * sizeof cp[0]);
@@ -3687,7 +3758,7 @@ static void gfast_finish(VkCommandBuffer cb) {
     VkBufferCopy back[GMAP_MAX];
     for (int i = 0; i < gfast_n; i++) back[i] = (VkBufferCopy){gfast_cp[i].dstOffset, gfast_cp[i].srcOffset, gfast_cp[i].size};
     vk_full_barrier(cb);
-    vkCmdCopyBuffer(cb, gfast_buf, gmem_buf, (uint32_t)gfast_n, back);
+    gmem_copy(cb, gfast_buf, true, (uint32_t)gfast_n, back);
     vk_full_barrier(cb);
     gfast_n = 0;
 }
@@ -3875,7 +3946,7 @@ static bool vcache_lookup(uint64_t addr, uint64_t size, VkBuffer *buf, VkDeviceS
             vc_on = 0;
         }
     }
-    if (!vc_on || !gmem_buf || size > VC_MAX_RANGE) return false;
+    if (!vc_on || !heap_parts[0].buf || size > VC_MAX_RANGE) return false;
     uint64_t lo = (addr - HEAP_BASE) & ~(VC_PAGE - 1), hi = (addr - HEAP_BASE + size + VC_PAGE - 1) & ~(VC_PAGE - 1);
     if (hi > gmem_size) return false;
     uint64_t pend = vk_pending_seq();
@@ -3966,7 +4037,7 @@ void vc_flush(void) {
             cp[nc++] = (VkBufferCopy){o, o - e->lo, VC_PAGE};
         }
         if (nc) {
-            vkCmdCopyBuffer(cb, gmem_buf, e->buf, (uint32_t)nc, cp);
+            gmem_copy(cb, e->buf, false, (uint32_t)nc, cp);
             for (int k = 0; k < nc; k++) prof_vc_copied += cp[k].size;
         }
         e->gen = g;
@@ -3982,13 +4053,13 @@ static bool guest_direct(uint64_t addr, uint64_t size, VkBuffer *buf, VkDeviceSi
     static int copy = -1;
     if (copy < 0) copy = getenv("LARECOMP_VK_COPY_VERTICES") != NULL;
     if (copy || addr < HEAP_BASE) return false;
-    if (addr + size > HEAP_BASE + gmem_size && kernel_heap_size() != gmem_tried) { gmem_tried = kernel_heap_size(); gmem_info(); }
-    if (!gmem_buf || addr + size > HEAP_BASE + gmem_size) return false;
-    if (gmem_alloc) nvn_heap_mirror_interest(addr, size);  // (heap mirror: vertex / index data read from it)
+    if (addr + size > HEAP_BASE + gmem_size && kernel_heap_size() != gmem_tried) { gmem_tried = kernel_heap_size(); gmem_info(false); }
+    if (!heap_parts[0].buf || addr + size > HEAP_BASE + gmem_size) return false;
+    if (heap_parts[0].alloc) nvn_heap_mirror_interest(addr, size);  // (heap mirror: vertex / index data read from it)
     if (vcache_lookup(addr, size, buf, off)) return true;
-    *buf = gmem_buf;
     *off = addr - HEAP_BASE;
-    return true;
+    *buf = gmem_range(off, size);
+    return *buf != VK_NULL_HANDLE;
 }
 
 static int g_cs_n;  // (compute program table below)
@@ -4001,12 +4072,7 @@ void vk_exec_reset(void) {
     memset(pipe_tab, 0, sizeof pipe_tab);
     g_cs_n = 0;
     gcopy_gen++;
-    if (gmem_buf) {
-        vkDestroyBuffer(g_vk.dev, gmem_buf, NULL);
-        vkFreeMemory(g_vk.dev, gmem_mem, NULL);
-        gmem_buf = VK_NULL_HANDLE;
-        gmem_mem = VK_NULL_HANDLE;
-    }
+    gmem_free(heap_parts);
     gmem_size = gmem_tried = 0;
     for (int i = 0; i < VC_TAB; i++)  // (the vertex cache: copies of the old pages)
         if (vc_tab[i].buf) vmaDestroyBuffer(g_vk.vma, vc_tab[i].buf, vc_tab[i].mem);
@@ -4103,6 +4169,7 @@ static VkDescriptorSet stage_set(Prog *p, VkDescriptorSetLayout layout, uint32_t
     VkWriteDescriptorSet w[MAX_BIND];
     VkDescriptorBufferInfo bi[MAX_BIND];
     VkDescriptorImageInfo ii[MAX_BIND];
+    bool marked_heap = false;
     int n = 0;
     int sg = stage == 1 ? 1 : 0;
     float rs[66][4] = {{1, 1, 0, 0}};  // ([65]: mirror mode, renderer.m)
@@ -4135,10 +4202,12 @@ static VkDescriptorSet stage_set(Prog *p, VkDescriptorSetLayout layout, uint32_t
             bi[n] = cbuf_info(stage, si, (int)b->binding, gx, gy, gz);
             w[n].pBufferInfo = &bi[n];
         } else if (b->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER) {
-            // Astral Chain heap mirror: the shader reaches guest memory through this stage's storage buffers.
-            if (gmem_alloc && stage >= 0 && stage < 6)
+            bi[n] = b->binding == GFAST_BUFFER_INDEX ? gfast_info() : gmem_info(b->binding == GMEM_HIGH_BINDING);
+            // Both heap bindings and the fast copy cover the same guest storage ranges.
+            if (!marked_heap && heap_parts[0].alloc && stage >= 0 && stage < 6) {
                 for (int k = 0; k < 16; k++) if (st.sbuf[stage][k].addr) nvn_heap_mirror_interest(st.sbuf[stage][k].addr, st.sbuf[stage][k].size);
-            bi[n] = b->binding == GFAST_BUFFER_INDEX ? gfast_info() : gmem_info();
+                marked_heap = true;
+            }
             w[n].pBufferInfo = &bi[n];
         } else {
             continue;  // rscale / tint: written below, once the textures (and their scales) are known
@@ -4168,7 +4237,7 @@ static VkDescriptorSet stage_set(Prog *p, VkDescriptorSetLayout layout, uint32_t
 }
 
 // ================================================================== compute
-typedef struct { Prog p; ShaderInfo *si; VkPipeline pipe; uint32_t local[3]; } CsProg;
+typedef struct { Prog p; ShaderInfo *si; VkPipeline pipe; uint32_t local[4]; } CsProg;  // x, y, z, shared words
 
 static void build_compute(void *arg) {
     CsProg *cp = arg;
@@ -4179,8 +4248,8 @@ static void build_compute(void *arg) {
     VkShaderModule m = vk_module(spv, n);
     free(spv);
     cp->p.layout = make_layout(&cp->p, 1, VK_SHADER_STAGE_COMPUTE_BIT, 0);
-    VkSpecializationMapEntry me[3] = {{0, 0, 4}, {1, 4, 4}, {2, 8, 4}};
-    VkSpecializationInfo spec = {3, me, 12, cp->local};
+    VkSpecializationMapEntry me[4] = {{0, 0, 4}, {1, 4, 4}, {2, 8, 4}, {3, 12, 4}};
+    VkSpecializationInfo spec = {4, me, sizeof cp->local, cp->local};
     VkComputePipelineCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
                                       .stage = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
                                                 .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = m, .pName = "main",
@@ -4219,6 +4288,16 @@ static CsProg *compute_program(NvnProgram *np) {
     for (int i = 0; i < 3; i++) {
         cp->local[i] = ss->control ? *(const uint32_t *)(ss->control + 0x748 + 4 * i) : 1;
         if (!cp->local[i]) cp->local[i] = 1;
+    }
+    // NVN stores the shared byte count immediately after the three workgroup dimensions.
+    // The largest request in the game is 18 KiB. Reserving 48 KiB for every program
+    // exceeded maxComputeSharedMemorySize on Radeon (32 KiB).
+    uint32_t bytes = ss->control ? *(const uint32_t *)(ss->control + 0x754) : 0;
+    cp->local[3] = bytes ? (bytes - 1) / 4 + 1 : 1;
+    if (cp->local[3] > g_vk.props.limits.maxComputeSharedMemorySize / 4) {
+        LOG("[compute] shared memory request exceeds device limit: %u bytes\n", bytes);
+        built_set(&cp->p.state, 2);
+        return cp;
     }
     save_glsl(cp->si->msl, ss->code_addr, "cs");
     run_job(build_compute, cp);

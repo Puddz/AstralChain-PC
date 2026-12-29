@@ -134,7 +134,8 @@ EXT_REVIEWED = (
     '// ------------------------------------------------------------------ instruction translation\n',
     '#include "maxwell_ext.h"\n'
     '    } else if (OPM(0xef40000000000000ull, 0xfff8000000000000ull) || OPM(0xef50000000000000ull, 0xfff8000000000000ull)) {  // LDL / STL',
-    '    if (c->uses_shared) sp(&s, "shared uint smem_[%d];\\n", SMEM_WORDS);\n    sp(&s, "void main() {\\n");',
+    '    if (c->uses_shared) sp(&s, "layout(constant_id = 3) const uint smemWords = 1u; shared uint smem_[smemWords];\\n");\n'
+    '    sp(&s, "void main() {\\n");',
     '    "#extension GL_KHR_shader_subgroup_shuffle_relative : require\\n"\n'
     '    "#extension GL_KHR_shader_subgroup_vote : require\\n"\n'
     '    "#extension GL_KHR_shader_subgroup_ballot : require\\n"',
@@ -170,6 +171,22 @@ S2R_REVIEWED = ('        case 0x1e: case 0x1f: set_reg(c, d, "0u"); break;  // W
                 '        default: fail(c, "unsupported special register %#x at %#x", sr, pc); break;')
 
 
+# Route GLSL global accesses through the two heap bindings. Rewrite stores before
+# reads, leaving the compute fast-copy path and the Metal emitter alone.
+HEAP_PATCHES = (
+    ('    if (info->uses_gmem_map) {  // (compute)',
+     '    if (info->uses_gmem) ext_heap(&s, set, c->uses_gmem_store);\n'
+     '    if (info->uses_gmem_map) {  // (compute)', 1),
+    ('gmem_.w[uint(ga >> 2) + %du] = %s;', 'heapWrite(uint(ga >> 2) + %du, %s);', 2),
+    ('atomicAnd(gmem_.w[uint(ga >> 2)], ~(0x%xu << sh)); atomicOr(gmem_.w[uint(ga >> 2)], v);',
+     'heapMask(uint(ga >> 2), ~(0x%xu << sh), v);', 1),
+    ('atomicAnd(gmem_.w[wi], ~(0x%xu << sh)); "\n                       "atomicOr(gmem_.w[wi], (%s & 0x%xu) << sh);',
+     'heapMask(wi, ~(0x%xu << sh), (%s & 0x%xu) << sh);', 1),
+    ('gmem_.w[uint(ga >> 2) + %du]', 'heapRead(uint(ga >> 2) + %du)', 2),
+    ('gmem_.w[uint(ga >> 2)]', 'heapRead(uint(ga >> 2))', 5),
+)
+
+
 def prepare_translator(reference: Path, output: Path) -> Path:
     source = reference/'runtime/nvn/maxwell/translate.c'
     with source.open('rb') as stream:
@@ -185,6 +202,7 @@ def prepare_translator(reference: Path, output: Path) -> Path:
                                           CRS_REVIEWED + GUARD_REVIEWED + EXT_REVIEWED)]
     patches += [(BAR_ORIGINAL[0], BAR_REVIEWED[0], 1), (BAR_ORIGINAL[1], BAR_REVIEWED[1], 1),
                 (BAR_ORIGINAL[2], BAR_REVIEWED[2], 2)]
+    patches.extend(HEAP_PATCHES)
     for original, replacement, expected in patches:
         if text.count(original) != expected:
             raise ValueError('expected exactly one reviewed translator patch location')
