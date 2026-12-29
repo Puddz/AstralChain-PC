@@ -1314,10 +1314,8 @@ static float hud_shift_px, hud_shift_py;
 // (the F2 HUD layout's size: the element drawn now is this much larger or smaller, about its panel's corner, a point
 // in the target's pixels; a narrower scissor is sized with it)
 static float hud_scale = 1, hud_ax, hud_ay;
-// (wider than 16:9: the element drawn now is kept in the 16:9 area in the middle, draw_'s ui_box. The game works out
-// a scissor narrower than the target as if the UI covered the whole width, x and width times the target's width /
-// 1280: the scissor goes into that area as the element does. Issue #38: the list of a case's results was cut off on
-// the left)
+// The game computes UI scissors across the full target width. Map them into the centred 16:9 layout
+// before applying any HUD shift or scale (case results, #38, and the button guide's sweep, #53).
 static bool ui_box_scissor;
 static VkRect2D scissor_rect(void) {
     int w, h;
@@ -4978,7 +4976,7 @@ static void draw_(CmdRec *r, bool indexed) {
     // (x: 2/1280 ... -1, y: -2/720 ... 1); cbuf 4 = binding 1, row 0 = the element's x. A quad covering the whole
     // 1280 width (a fade or a backdrop) keeps the full width, except a video (uiyuvshader / uiyuvashader: the title
     // screen's background and logo, Bink movies), which is 16:9 footage and gets the box (black at the sides).
-    bool ui_box = false, video_sides = false;
+    bool ui_box = false, video_sides = false, hud_clip = false;
     int hud_side = 0, hud_corner = 0;  // (AC_HUD_EDGES: -1 to the left edge, 1 to the right; corner 0-3: top left,
                                        // bottom left, top right, bottom right)
     bool hud_move = false;             // (the panel moves toward the edge: AC_HUD_EDGES, wider than 16:9)
@@ -5042,7 +5040,7 @@ static void draw_(CmdRec *r, bool indexed) {
         // being by the person aimed at in the middle (its parts at x 800-1015): from x 1100 on such a part moves.
         // The F2 HUD layout (las/menu.cpp) moves each corner's panels on from there: across, a share of that band
         // (100% the edge, 0 the 16:9 place), and up or down; a panel's corner is its side and its height in the
-        // layout (above or below y 360: the HUD's panels keep to the corners, their parts within 300 of them).
+        // layout (above or below y 360, except the button guide which straddles that line).
         // The Legion wheel (Y held; issue #29) is at the player, and its parts are turned every way: the ring that
         // follows the stick lies on its side (rolled a quarter turn, so the yaw ratio above is its tilt over nearly
         // nothing), the cube's faces spin about a slanted axis, a spinner leans forward. A panel's parts are upright
@@ -5073,6 +5071,7 @@ static void draw_(CmdRec *r, bool indexed) {
             float nx = m[4] * m[9] - m[8] * m[5], ny = m[8] * m[1] - m[0] * m[9], nz = m[0] * m[5] - m[4] * m[1];
             float nl = sqrtf(nx * nx + ny * ny + nz * nz);
             bool upright = !(fabsf(m[4]) >= 0.2f * xl || fabsf(m[5]) < 0.85f * yl);
+            bool hud_bottom = m[7] >= 360;
             if (fabsf(m[0]) > 0.05f) {
                 float yaw = m[8] / m[0], tx = m[3];
                 if (yaw > 0.25f && tx < 640) hud_side = -1;
@@ -5083,6 +5082,11 @@ static void draw_(CmdRec *r, bool indexed) {
             if (nl > 1e-6f) {
                 float n[3] = {nx / nl, ny / nl, nz / nl};
                 if (n[2] < 0) { n[0] = -n[0]; n[1] = -n[1]; n[2] = -n[2]; }
+                // The button guide bobs around y 395. Its heading and first row can be above y 360,
+                // and its sweeping strips cross that line. Keep the whole guide on the bottom-right
+                // F2 transform. Its normal distinguishes it from the flat minimap and steeper item panel.
+                if (m[3] > 640 && fabsf(n[0] - 0.494f) < 0.003f && fabsf(n[1] - 0.131f) < 0.003f)
+                    hud_bottom = true;
                 if (hud_side) {
                     bool have = false;
                     for (int i = 0; i < nmoved[0] && !have; i++)
@@ -5110,11 +5114,14 @@ static void draw_(CmdRec *r, bool indexed) {
                 }
             }
             if (hud_side) {
+                // The 3D HUD projection already accounts for the wide aspect, but the game's scissor
+                // does not. Correct it even when the panel stays in the middle (HUD edges off).
+                hud_clip = rt_wide;
                 extern volatile long ac_hud_seen;  // (live_settings.h: the menu's hint that F2 places the HUD)
                 if (rt_wide && !ac_hud_seen) ac_hud_seen = 1;
                 extern int ac_hud_edges_on(void);
                 hud_move = rt_wide && ac_hud_edges_on();
-                if (hud_move || hud_pct != 100) hud_corner = (hud_side > 0 ? 2 : 0) + (m[7] >= 360 ? 1 : 0);
+                if (hud_move || hud_pct != 100) hud_corner = (hud_side > 0 ? 2 : 0) + hud_bottom;
                 else hud_side = 0;
             }
         }
@@ -5226,7 +5233,7 @@ static void draw_(CmdRec *r, bool indexed) {
             if (x1 < pw) cr[ncr++] = (VkClearRect){{{x1 > 0 ? x1 : 0, 0}, {(uint32_t)(pw - (x1 > 0 ? x1 : 0)), (uint32_t)ph}}, 0, 1};
             if (ncr) vkCmdClearAttachments(cb, 1, &ca, ncr, cr);
         }
-        ui_box_scissor = ui_box;
+        ui_box_scissor = ui_box || hud_clip;
         hud_shift_px = hud_shift_py = 0;
         hud_scale = 1;
         float vy = vp[1] * vp_sy + vp_oy, vh = vp[3] * vp_sy;
