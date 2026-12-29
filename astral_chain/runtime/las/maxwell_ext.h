@@ -6,11 +6,26 @@
  * Encodings were checked against nvdisasm 11.4 (SM50) on words from the game's own compute shaders
  * (output/research/cs-dis). Unsupported variants fail translation explicitly instead of guessing.
  *
- * Shared memory: `shared uint smem_[SMEM_WORDS]` (48 KB, the GM20B per-block maximum and the common Vulkan
- * maxComputeSharedMemorySize); indices are clamped into it. Sub-word stores use atomics, since neighbouring
+ * Shared memory: specialize the word count from the NVN control section (exec.c).
+ * Sub-word stores use atomics, since neighbouring
  * invocations may own the other bytes of a word. */
 #ifdef MAXWELL_EXT_DEFS
-#define SMEM_WORDS 12288
+#include "gmem.h"
+
+// Route each word separately so even a vector spanning the split works. Two ordinary
+// bindings keep per-lane addresses independent of descriptor indexing support.
+static void ext_heap(Str *s, int set, bool writable) {
+    sp(s, "layout(std430, set = %d, binding = %d) %sbuffer GMemHigh { uint w[]; } ghigh_;\n"
+          "const uint split_ = %uu;\n"
+          "uint heapRead(uint i) { return i < split_ ? gmem_.w[i] : ghigh_.w[i - split_]; }\n",
+       set, GMEM_HIGH_BINDING, writable ? "" : "readonly ", GMEM_SPLIT / 4);
+    if (writable)
+        sp(s, "void heapWrite(uint i, uint v) { if (i < split_) gmem_.w[i] = v; else ghigh_.w[i - split_] = v; }\n"
+              "void heapMask(uint i, uint mask, uint v) {\n"
+              "  if (i < split_) { atomicAnd(gmem_.w[i], mask); atomicOr(gmem_.w[i], v); }\n"
+              "  else { atomicAnd(ghigh_.w[i - split_], mask); atomicOr(ghigh_.w[i - split_], v); }\n"
+              "}\n");
+}
 
 // old_ = atomic <op> of v on the lvalue mem (GLSL). op: 0 add, 1 min, 2 max, 5 and, 6 or, 7 xor, 8 exch.
 // Signed min/max (S32) run as compare-and-swap loops: the storage is uint.
@@ -41,7 +56,7 @@ static bool ext_compute_only(Ctx *c, const char *what, uint32_t pc) {
             c->uses_shared = true;
             if (a == RZ) sprintf(t, "%uu", off);
             else sprintf(t, "(%s + %uu)", R(a), off);
-            sp(&c->body, "    { uint sa = %s; uint si = min(sa >> 2, %du);\n", t, SMEM_WORDS - 1);
+            sp(&c->body, "    { uint sa = %s; uint si = min(sa >> 2, smemWords - 1u);\n", t);
             int nw = size == 5 ? 2 : size == 6 ? 4 : 1;
             if (!store) {
                 static const char *const ext[] = {"(v >> sh) & 0xFFu", "uint(int(v << (24u - sh)) >> 24)", "(v >> sh) & 0xFFFFu",
@@ -50,7 +65,7 @@ static bool ext_compute_only(Ctx *c, const char *what, uint32_t pc) {
                     if (d != RZ) { c->reg_used[d] = 1; sp(&c->body, "      uint v = smem_[si]; uint sh = (sa & %du) * 8u; r%d = %s;\n", size < 2 ? 3 : 2, d, ext[size]); }
                 } else {
                     for (int k = 0; k < nw; k++)
-                        if (d != RZ && d + k < RZ) { c->reg_used[d + k] = 1; sp(&c->body, "      r%d = smem_[min(si + %du, %du)];\n", d + k, k, SMEM_WORDS - 1); }
+                        if (d != RZ && d + k < RZ) { c->reg_used[d + k] = 1; sp(&c->body, "      r%d = smem_[min(si + %du, smemWords - 1u)];\n", d + k, k); }
                 }
             } else {
                 if (size < 4) {
@@ -59,7 +74,7 @@ static bool ext_compute_only(Ctx *c, const char *what, uint32_t pc) {
                        size < 2 ? 3 : 2, m, R(d), m);
                 } else {
                     for (int k = 0; k < nw; k++)
-                        sp(&c->body, "      smem_[min(si + %du, %du)] = %s;\n", k, SMEM_WORDS - 1, R(d == RZ ? RZ : d + k));
+                        sp(&c->body, "      smem_[min(si + %du, smemWords - 1u)] = %s;\n", k, R(d == RZ ? RZ : d + k));
                 }
             }
             sp(&c->body, "    }\n");
@@ -72,7 +87,7 @@ static bool ext_compute_only(Ctx *c, const char *what, uint32_t pc) {
             c->uses_shared = true;
             if (a == RZ) sprintf(t, "%uu", off);
             else sprintf(t, "(%s + %uu)", R(a), off);
-            sp(&c->body, "    { uint si = min(%s >> 2, %du); uint old_ = 0u; ", t, SMEM_WORDS - 1);
+            sp(&c->body, "    { uint si = min(%s >> 2, smemWords - 1u); uint old_ = 0u; ", t);
             ext_atomic(c, "smem_[si]", op, type == 1, R(b));
             if (d != RZ) { c->reg_used[d] = 1; sp(&c->body, " r%d = old_;", d); }
             sp(&c->body, " }\n");
@@ -98,8 +113,10 @@ static bool ext_compute_only(Ctx *c, const char *what, uint32_t pc) {
             const char *val = R(v);
             sp(&c->body, "      if (fw != 0xFFFFFFFFu) ");
             ext_atomic(c, "gfast_.w[fw]", op, type == 1, val);
-            sp(&c->body, "\n      else if (ok) ");
+            sp(&c->body, "\n      else if (ok && uint(ga >> 2) < split_) ");
             ext_atomic(c, "gmem_.w[uint(ga >> 2)]", op, type == 1, val);
+            sp(&c->body, "\n      else if (ok) ");
+            ext_atomic(c, "ghigh_.w[uint(ga >> 2) - split_]", op, type == 1, val);
             sp(&c->body, "\n");
             if (atom && d != RZ) { c->reg_used[d] = 1; sp(&c->body, "      r%d = old_;\n", d); }
             sp(&c->body, "    }\n");
