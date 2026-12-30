@@ -306,39 +306,41 @@ static int plat_written_pages_harvested_u(uint64_t addr,uint64_t size,uint64_t *
  * buffers, vertex/index data read in place). Registering a range forces its
  * pages to be copied once; afterwards only CPU-written pages are copied, and
  * only those ranges are scanned for writes. */
-static uint8_t *track_interest;
 static struct {uint64_t lo,hi;} track_ranges[8192];
 static unsigned track_nranges;
 static void nvn_heap_mirror_interest_u(uint64_t addr,uint64_t size) {
  if(!size || addr<heap_base || addr-heap_base>=HEAP_LIMIT) return;
- track_ready();
- if(!track_interest) {track_interest=calloc(TRACK_PAGES,1);if(!track_interest) boundary("mirror-interest-allocation",&state,state.pc);}
- uint64_t lo=(addr-heap_base)>>12,hi=(addr-heap_base+size+4095)>>12;
- if(hi>TRACK_PAGES) hi=TRACK_PAGES;
- uint64_t first=hi;
- for(uint64_t i=lo;i<hi;i++) if(!track_interest[i]) {
-  track_interest[i]=1;track_mirror_seen[i]=~track_gen[i]; /* copy once */
-  if(first==hi) first=i;
- }
- if(first==hi) return;
- /* The list only grows and stays sorted, with overlapping or adjacent ranges merged (the dirty scan coalesces
-  * neighbours into few GetWriteWatch calls). */
+ uint64_t offset=addr-heap_base;
+ if(size>HEAP_LIMIT-offset) size=HEAP_LIMIT-offset;
+ uint64_t lo=offset>>12,hi=(offset+size+4095)>>12;
+
+ /* The sorted ranges merge neighbours. Most draws bind buffers already inside
+  * one range, so a single lookup avoids walking thousands of pages again. */
  unsigned a=0,b=track_nranges;
- while(a<b) {unsigned m=(a+b)/2;if(track_ranges[m].hi<first) a=m+1; else b=m;}
- if(a<track_nranges && track_ranges[a].lo<=hi) {
-  if(first<track_ranges[a].lo) track_ranges[a].lo=first;
-  if(hi>track_ranges[a].hi) track_ranges[a].hi=hi;
- } else {
-  if(track_nranges==8192) boundary("mirror-interest-ranges",&state,state.pc);
-  memmove(&track_ranges[a+1],&track_ranges[a],(track_nranges-a)*sizeof(track_ranges[0]));
-  track_ranges[a].lo=first;track_ranges[a].hi=hi;track_nranges++;
- }
- unsigned k=a+1;
- while(k<track_nranges && track_ranges[k].lo<=track_ranges[a].hi) {
-  if(track_ranges[k].hi>track_ranges[a].hi) track_ranges[a].hi=track_ranges[k].hi;
+ while(a<b) {unsigned m=(a+b)/2;if(track_ranges[m].hi<lo) a=m+1; else b=m;}
+ if(a<track_nranges && track_ranges[a].lo<=lo && hi<=track_ranges[a].hi) return;
+
+ /* Mark only gaps for the first copy. Re-marking any overlapping pages could
+  * overwrite newer GPU data with the CPU's older copy. */
+ track_ready();
+ unsigned k=a;
+ uint64_t page=lo;
+ while(k<track_nranges && track_ranges[k].lo<=hi) {
+  for(;page<track_ranges[k].lo;page++) track_mirror_seen[page]=~track_gen[page];
+  page=track_ranges[k].hi;
   k++;
  }
- if(k>a+1) {memmove(&track_ranges[a+1],&track_ranges[k],(track_nranges-k)*sizeof(track_ranges[0]));track_nranges-=k-a-1;}
+ for(;page<hi;page++) track_mirror_seen[page]=~track_gen[page];
+
+ if(k==a) {
+  if(track_nranges==8192) boundary("mirror-interest-ranges",&state,state.pc);
+ } else {
+  if(track_ranges[a].lo<lo) lo=track_ranges[a].lo;
+  if(track_ranges[k-1].hi>hi) hi=track_ranges[k-1].hi;
+ }
+ if(k!=a+1) memmove(&track_ranges[a+1],&track_ranges[k],(track_nranges-k)*sizeof(track_ranges[0]));
+ track_nranges=track_nranges-(k-a)+1;
+ track_ranges[a].lo=lo;track_ranges[a].hi=hi;
 }
 /* Pages written since the mirror last copied them, within the registered ranges. */
 static int nvn_heap_mirror_dirty_u(uint64_t limit,uint64_t *pages,int max) {

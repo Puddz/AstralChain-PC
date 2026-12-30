@@ -1538,6 +1538,7 @@ typedef struct {
     bool vs_uses_vid;
     bool warmed, drawn;  // (program warm-up: created ahead of its first draw / drawn since)
     bool hdr_tm;         // the game's tonemap, with HDR output's main (hdr.c vk_hdr_tonemap_glsl)
+    uint64_t stage_hashes[2];  // also used to recognize HUD and video shaders on every draw
     uint64_t ident;      // its code hashes and keys as created, the same in every session (pipeline warm-up records)
     VkPipeline vs_lib, fs_lib;  // its shader libraries (shader libraries below), or NULL
     _Atomic int state;  // 0 building, 1 ready, 2 failed
@@ -1789,7 +1790,7 @@ static void translate_program(void *arg) {
 #define PROG_TAB 4096
 static struct { uint64_t key; Prog *prog; } prog_tab[PROG_TAB];
 
-static void warm_record(const NvnProgram *np, const ShaderKey *vkey, const ShaderKey *fkey);
+static void warm_record(const Prog *p);
 static Prog *get_program_ex(NvnProgram *np, ShaderKey *vkey, ShaderKey *fkey, bool from_draw);
 static uint64_t stage_hash(const NvnProgram *np, int i);
 static uint64_t hmix(uint64_t h, const void *p, size_t n);
@@ -1834,15 +1835,15 @@ static Prog *get_program_ex(NvnProgram *np, ShaderKey *vkey, ShaderKey *fkey, bo
     prog_tab[slot].prog = p;
     for (int i = 0; i < 2; i++) {
         p->code[i] = (np->stage_mask & (1u << i)) ? np->stages[i].code_addr : 0;  // (fragment 0: vertex-only)
+        p->stage_hashes[i] = stage_hash(np, i);
         p->cmax[i] = np->stages[i].const_offset ? np->stages[i].const_offset : 0x10000;
     }
     p->vkey = *vkey;
     p->fkey = *fkey;
-    uint64_t sh[2] = {stage_hash(np, 0), stage_hash(np, 1)};
-    p->ident = hmix(hmix(hmix(0xcbf29ce484222325ull, sh, sizeof sh), vkey, sizeof *vkey), fkey, sizeof *fkey);
+    p->ident = hmix(hmix(hmix(0xcbf29ce484222325ull, p->stage_hashes, sizeof p->stage_hashes), vkey, sizeof *vkey), fkey, sizeof *fkey);
     pipe_warm_add(p);
     p->warmed = !from_draw;
-    if (from_draw) warm_record(np, vkey, fkey);
+    if (from_draw) warm_record(p);
     else warm_stat_queued++;
     run_translate(translate_program, p);
     return p;
@@ -1892,15 +1893,15 @@ static void warm_load(void) {
     if (magic != WARM_MAGIC) remove("cache/programs.bin");  // (older layout: rebuilt from the next draws)
     LOG("[vk] program warm-up: %d recorded variants\n", warm_n);
 }
-static void warm_record(const NvnProgram *np, const ShaderKey *vkey, const ShaderKey *fkey) {
+static void warm_record(const Prog *p) {
     if (warm_off()) return;
     if (warm_n < 0) warm_load();
     WarmRec r;
     memset(&r, 0, sizeof r);
-    r.vh = stage_hash(np, 0);
-    r.fh = stage_hash(np, 1);
-    r.vkey = *vkey;
-    r.fkey = *fkey;
+    r.vh = p->stage_hashes[0];
+    r.fh = p->stage_hashes[1];
+    r.vkey = p->vkey;
+    r.fkey = p->fkey;
     for (int i = 0; i < warm_n; i++) if (!memcmp(&warm_rec[i], &r, sizeof r)) return;
     if (warm_n == WARM_MAX) return;
     warm_rec[warm_n++] = r;
@@ -4498,7 +4499,7 @@ static void draw_(CmdRec *r, bool indexed) {
             }
         }
         for (int i = 0; i < nskip; i++)  // (either hash: this one, or the programs.bin / [draw] log one)
-            if (last_hash == skip[i] || stage_hash(st.program, 1) == skip[i]) { SKIPPED(); return; }
+            if (last_hash == skip[i] || pr->stage_hashes[1] == skip[i]) { SKIPPED(); return; }
         extern bool pot_level_active(void);
         if (last_hash == 0xa2177dbb72197bd9ull && pot_level_active()) { SKIPPED(); return; }
         // No HUD (F3, app_window.h; AC_HUD_HIDDEN=1 from the start; issue #35): what the game draws with its UI shaders
@@ -4508,9 +4509,9 @@ static void draw_(CmdRec *r, bool indexed) {
         static int hud_env;
         if (!hud_env) { hud_env = 1; const char *e = getenv("AC_HUD_HIDDEN"); if (e && e[0] == '1') ac_hud_hidden = 1; }
         if (ac_hud_hidden) {
-            uint64_t vsh = stage_hash(st.program, 0);
+            uint64_t vsh = pr->stage_hashes[0];
             if (vsh == 0xa09bf88abb4a04a7ull || vsh == 0x833ab16b25a072acull) {
-                uint64_t fsh = stage_hash(st.program, 1);
+                uint64_t fsh = pr->stage_hashes[1];
                 if (fsh != 0xf33b4e637319bed0ull && fsh != 0xef0a83385ad50ec7ull) { SKIPPED(); return; }
             }
         }
@@ -4526,7 +4527,7 @@ static void draw_(CmdRec *r, bool indexed) {
         static uint64_t watch = 1;
         static int nwatch;
         if (watch == 1) { const char *e = getenv("LARECOMP_WATCH_FS"); watch = e ? strtoull(e, NULL, 16) : 0; }
-        if (watch && nwatch < 4000 && stage_hash(st.program, 1) == watch) {
+        if (watch && nwatch < 4000 && pr->stage_hashes[1] == watch) {
             nwatch++;
             extern volatile int g_debug_frame_request;  // LARECOMP_WATCH_DEBUG=<n>: debug-dump the frame of the n-th draw
             const char *wd = getenv("LARECOMP_WATCH_DEBUG");
@@ -4827,7 +4828,7 @@ static void draw_(CmdRec *r, bool indexed) {
     extern volatile int ac_hud_scale;  // (live_settings.h: the F2 HUD layout's size, percent; at any aspect)
     int hud_pct = ac_hud_scale < 50 ? 50 : ac_hud_scale > 150 ? 150 : ac_hud_scale;
     bool rt_wide = st.rt.ncolor && st.rt.color[0] && (uint64_t)st.rt.color[0]->width * 9 > (uint64_t)st.rt.color[0]->height * 16 * 101 / 100;
-    uint64_t ui_vs = st.rt.ncolor && st.rt.color[0] ? stage_hash(st.program, 0) : 0;
+    uint64_t ui_vs = st.rt.ncolor && st.rt.color[0] ? pr->stage_hashes[0] : 0;
     bool ui_tiling = ui_vs == 0x833ab16b25a072acull;  // (uitilingshader: dot patterns, the menus' dotted lines)
     if (st.rt.ncolor && st.rt.color[0] && (rt_wide || hud_pct != 100) &&
         (ui_vs == 0xa09bf88abb4a04a7ull || ui_tiling) && st.ubuf[0][0].addr && st.ubuf[0][0].size >= 48 * 4) {
@@ -4837,7 +4838,7 @@ static void draw_(CmdRec *r, bool indexed) {
         // issue #38: it is read back by the layout's x over 1280 across its whole width, so what goes into it is not
         // put in the middle)
         if (ui_box && !renderer_texture_presented(st.rt.color[0])) ui_box = false;
-        uint64_t fsh = stage_hash(st.program, 1);
+        uint64_t fsh = pr->stage_hashes[1];
         bool video = fsh == 0xf33b4e637319bed0ull || fsh == 0xef0a83385ad50ec7ull;
         if (ui_box && !video && r->x[2] <= 6 && k.stride[0] >= 16 && st.vbuf[0].addr && st.vbuf[0].size >= 4 * k.stride[0] &&
             st.ubuf[0][1].addr && st.ubuf[0][1].size >= 16) {
@@ -4981,7 +4982,7 @@ static void draw_(CmdRec *r, bool indexed) {
     // scene after a new game, 1600x900 Y + two 800x450 chroma planes, a quad over the whole target): wider than 16:9
     // it was stretched to the full width. It goes in the 16:9 area in the middle, with the sides cleared to black (an
     // in-engine scene is drawn under it).
-    if (!ui_box && rt_wide && !st.rt.depth && stage_hash(st.program, 1) == 0xd8e428b833e6b3abull &&
+    if (!ui_box && rt_wide && !st.rt.depth && pr->stage_hashes[1] == 0xd8e428b833e6b3abull &&
         vp[0] == 0 && vp[2] >= (float)st.rt.color[0]->width - 0.5f)
         ui_box = video_sides = true;
     {   // camera-attached effects sized for 16:9 are widened with the view (runtime/hle/widescreen.c)
@@ -5289,7 +5290,7 @@ static void debug_draw(Prog *pr, CmdRec *r, bool indexed) {
     LOG("[draw] %s inst %llu mode %llu count %llu prog vs=%llx fs=%llx (%016llx %016llx) | vs cb %#x fs cb %#x | rt %d", indexed ? "e" : "a",
         (unsigned long long)(indexed ? r->x[6] : r->x[4]), (unsigned long long)r->x[0], (unsigned long long)r->x[2],
         (unsigned long long)st.program->stages[0].code_addr, (unsigned long long)st.program->stages[1].code_addr,
-        (unsigned long long)stage_hash(st.program, 0), (unsigned long long)stage_hash(st.program, 1),
+        (unsigned long long)pr->stage_hashes[0], (unsigned long long)pr->stage_hashes[1],
         pr->vi->cbuf_mask, pr->fi->cbuf_mask, st.rt.ncolor);
     for (int i = 0; i < st.rt.ncolor; i++) if (st.rt.color[i]) LOG(" %ux%u/f%#x", st.rt.color[i]->width, st.rt.color[i]->height, st.rt.color[i]->format);
     if (st.rt.depth) LOG(" d%#x %p", st.rt.depth->format, (void *)st.rt.depth);

@@ -2,6 +2,15 @@
 
 Fixes marked *not yet confirmed* were tested in scripted runs, but not yet confirmed in play.
 
+**2026-12-30**
+
+- **Lower CPU cost in busy scenes** (issue #63, *not yet confirmed in play*). The renderer reuses shader
+  hashes and skips repeated scans of memory ranges it already tracks. No settings change is needed.
+  In a File 1 street scene at 5760×1080, the renderer took 3.5 ms of CPU time per frame, down from 6.9 ms.
+  Uncapped frame rate rose from 86 to 115 fps on average across three runs per build. In a second scene at
+  2560×1440 the renderer took 2.5 ms instead of 4.3 ms, with little change in frame rate.
+  Tested on a Ryzen 7 7800X3D and RTX 4090. Performance in HQ on the reported Ryzen 5 3600 is still unverified.
+
 **2026-12-29**
 
 - **Ultrawide button guide animation** (issue #53, *not yet confirmed in play*). The translucent strip now sweeps
