@@ -105,6 +105,7 @@ powershell -File astral_chain\run_guarded.ps1 -Run build\<new folder> -Seconds 3
 | `AC_SLEEP_SPIN=1` / `AC_SLEEP_GUARD_US=<n>` | Guest sleeps under 2 ms: spin with SwitchToThread as before / wake n us early on the high-resolution timer and yield the rest (default 0) |
 | `LARECOMP_VK_WW_BATCH=0` | One write tracking query per texture check, as before the batched checks (`exec.c` `ww_written_pages`); the profile line's `write watch` part counts the queries by caller |
 | `AC_GPU_HANG_MS=<ms>` | GPU hang stop threshold (default 1200) |
+| `AC_GPU_PROGRESS=0` | No record of the GPU's progress (the `[gpu-stop]` lines after a hang stop or a lost device) |
 | `LARECOMP_DUMP_TEX=<min width>` | Level-0 data of up to 24 textures (as uploaded, unswizzled) to `tex_*.bin` in the run folder |
 | `LARECOMP_DUMP_ASTC=<min width>` | Blocks and CPU decode of up to 16 ASTC textures (with `LARECOMP_GPU_ASTC=0`) to `astc_*.bin` |
 | `LARECOMP_GPU_ASTC=0` | Decode ASTC on the CPU, as before the GPU decoder |

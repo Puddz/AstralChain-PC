@@ -70,6 +70,7 @@ void vk_collect_dead(void);
 // ================================================================== submissions
 // A submission = optional upload command buffer + the main one, signalling the timeline with its number.
 #define SUBS 8
+enum { PG_UPLOAD, PG_UPLOADED, PG_FIRST };  // (GPU progress record: queries of a submission; then one per step)
 typedef struct {
     VkCommandBuffer main, upload;
     bool main_begun, upload_begun, ts;  // ts: GPU timestamps written (profiling)
@@ -138,6 +139,7 @@ uint64_t vk_pending_seq(void) { return submit_seq + 1; }
 // from runaway shaders ended in system bugchecks (0x119) on the first development PC; no correct frame keeps one
 // submission busy that long. Checked from its own thread: guest threads may poll fences instead of waiting.
 static _Atomic uint64_t hang_submitted;
+static void progress_report(uint64_t done, uint64_t submitted);
 static void *hang_watch(void *arg) {
     int64_t ms = (int64_t)(intptr_t)arg;
     uint64_t oldest = 0, since = 0;
@@ -159,6 +161,8 @@ static void *hang_watch(void *arg) {
         if (r != VK_TIMEOUT) { VK_CHECK(r); continue; }
         LOG("[vk] SAFETY STOP: GPU made no progress for %lld ms (submission %llu pending, %llu done); exiting before a "
             "driver reset\n", (long long)ms, (unsigned long long)atomic_load(&hang_submitted), (unsigned long long)done);
+        fflush(NULL);  // (first: the report asks the driver, which may not answer)
+        progress_report(done, atomic_load(&hang_submitted));
         fflush(NULL);
         _exit(86);
     }
@@ -348,6 +352,8 @@ static bool perf_qp_ready(void) {
     return prof_qp != VK_NULL_HANDLE;
 }
 
+static void progress_begin(uint64_t seq);
+static void progress_query(VkCommandBuffer cb, uint32_t q);
 static Sub *sub(void) {
     Sub *s = &subs[cur_sub];
     if (s->seq != submit_seq + 1) {  // slot reused: its previous submission must be done
@@ -366,6 +372,7 @@ static Sub *sub(void) {
         for (int i = 0; i < s->npools; i++) vkResetDescriptorPool(g_vk.dev, s->pools[i], 0);
         s->cur_pool = 0;
         s->seq = submit_seq + 1;
+        progress_begin(s->seq);
         s->main_begun = s->upload_begun = false;
     }
     return s;
@@ -429,6 +436,7 @@ VkCommandBuffer vk_upload_cmd(void) {
     Sub *s = sub();
     if (!s->upload_begun) {
         begin_cb(&s->upload, &s->upload_begun);
+        progress_query(s->upload, PG_UPLOAD);
         // after everything submitted before it: a submission's commands may start while the previous one's still run,
         // and these copies overwrite what those may read (textures being replaced, vertex cache pages)
         vk_full_barrier(s->upload);
@@ -470,12 +478,134 @@ static void dl_note(const char *fmt, ...) {
     va_end(ap);
 }
 void vk_dl_note_upload(void *img, uint32_t w, uint32_t h, uint32_t lv) { dl_note("  upload %p %ux%u lv%u", img, w, h, lv); }
+static void progress_report(uint64_t done, uint64_t submitted);
 void vk_devlost_dump(void) {
+    progress_report(vk_completed_seq(), submit_seq);
     if (!dl_on) return;
     LOG("[vk] last GPU operations before the device loss (oldest first):\n");
     for (unsigned i = dl_n > 64 ? dl_n - 64 : 0; i < dl_n; i++) LOG("[vk]   %s\n", dl_ring[i & 63]);
 }
+
+// ---- GPU progress record: what the GPU was doing when the hang stop (hang_watch) or a device loss ended the game.
+// Each submission's passes, dispatches and copies ("steps", the gp_mark calls) are noted with a GPU timestamp before
+// each. A timestamp is there once everything before it is done, so the last one names the step the GPU is stuck in.
+// Logged only then, as "[gpu-stop]". AC_GPU_PROGRESS=0: off (the steps are not timestamped, nothing is reported).
+enum { PG_STEPS = 512, PG_SHADERS = 8 };
+typedef struct {
+    _Atomic uint64_t seq;  // 0: none
+    _Atomic uint32_t n;
+    VkQueryPool pool;
+    uint64_t frame, submitted_ns;
+    bool window;  // waits for the window's image (the submission that presents)
+    // (text empty: a render pass, kept as numbers; formatting ~80 of them cost the render thread 0.5 ms a frame)
+    struct { char text[112]; struct { int colors, w, h, fmt, depth; } pass; uint32_t draws; uint64_t fs[PG_SHADERS]; } step[PG_STEPS];
+} Progress;
+static Progress progress[SUBS];
+static bool progress_on(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("AC_GPU_PROGRESS");
+        on = (!e || atoi(e)) && g_vk.query_reset && g_vk.props.limits.timestampComputeAndGraphics;
+    }
+    return on;
+}
+static void progress_begin(uint64_t seq) {  // (the slot's previous submission is done)
+    if (!progress_on()) return;
+    Progress *p = &progress[cur_sub];
+    atomic_store(&p->seq, 0);
+    if (!p->pool) {
+        VkQueryPoolCreateInfo qi = {.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, .queryType = VK_QUERY_TYPE_TIMESTAMP,
+                                    .queryCount = PG_FIRST + PG_STEPS};
+        if (vkCreateQueryPool(g_vk.dev, &qi, NULL, &p->pool) != VK_SUCCESS) { p->pool = VK_NULL_HANDLE; return; }
+    }
+    vkResetQueryPool(g_vk.dev, p->pool, 0, PG_FIRST + PG_STEPS);
+    extern uint64_t vk_frame_counter(void);
+    p->frame = vk_frame_counter();
+    p->submitted_ns = 0;
+    p->window = false;
+    atomic_store(&p->n, 0);
+    atomic_store(&p->seq, seq);
+}
+static void progress_query(VkCommandBuffer cb, uint32_t q) {
+    Progress *p = &progress[cur_sub];
+    if (atomic_load(&p->seq)) vkCmdWriteTimestamp2(cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, p->pool, q);
+}
+static bool progress_next(uint32_t *n) {  // the next step's place; filled in, then progress_add
+    Progress *p = &progress[cur_sub];
+    *n = atomic_load(&p->n);
+    if (!atomic_load(&p->seq) || *n == PG_STEPS) return false;
+    p->step[*n].draws = 0;
+    return true;
+}
+static void progress_add(VkCommandBuffer cb, uint32_t n) {
+    progress_query(cb, PG_FIRST + n);
+    atomic_store(&progress[cur_sub].n, n + 1);
+}
+static void progress_draw(uint64_t fs) {  // a draw of the current step, by its fragment shader's hash
+    Progress *p = &progress[cur_sub];
+    uint32_t n = atomic_load(&p->n);
+    if (!atomic_load(&p->seq) || !n) return;
+    uint64_t *l = p->step[n - 1].fs;
+    if (!p->step[n - 1].draws++) memset(l, 0, sizeof p->step[0].fs);
+    for (int i = 0; i < PG_SHADERS && l[i] != fs; i++)
+        if (!l[i]) { l[i] = fs; break; }
+}
+static void progress_submitted(bool window) {
+    Progress *p = &progress[cur_sub];
+    p->window = window;
+    p->submitted_ns = SDL_GetTicksNS();
+}
+static void progress_log(const Progress *p, uint32_t i, const char *what) {
+    if (p->step[i].text[0]) LOG("[gpu-stop]   %s %3u: %s", what, i, p->step[i].text);
+    else LOG("[gpu-stop]   %s %3u: pass: %d color %dx%d fmt %#x, depth %s", what, i, p->step[i].pass.colors, p->step[i].pass.w,
+             p->step[i].pass.h, p->step[i].pass.fmt, p->step[i].pass.depth ? "yes" : "no");
+    if (p->step[i].draws) {
+        LOG(", %u draws, fs", p->step[i].draws);
+        for (int k = 0; k < PG_SHADERS && p->step[i].fs[k]; k++) LOG(" %016llx", (unsigned long long)p->step[i].fs[k]);
+    }
+    LOG("\n");
+}
+static void progress_report(uint64_t done, uint64_t submitted) {  // (any thread; the submissions in it are not done)
+    if (!progress_on()) { LOG("[gpu-stop] no progress record (AC_GPU_PROGRESS=0, or not supported by this driver)\n"); return; }
+    LOG("[gpu-stop] %s, driver %u.%u.%u (%#x), swapchain %ux%u, %d builds pending\n", g_vk.props.deviceName,
+        VK_API_VERSION_MAJOR(g_vk.props.driverVersion), VK_API_VERSION_MINOR(g_vk.props.driverVersion),
+        VK_API_VERSION_PATCH(g_vk.props.driverVersion), g_vk.props.driverVersion, g_vk.sc_extent.width, g_vk.sc_extent.height,
+        atomic_load(&stat_compiles));
+    if (done == UINT64_MAX) done = 0;  // (device lost)
+    if (submitted > done + SUBS) done = submitted - SUBS;
+    bool shown = false;
+    for (uint64_t seq = done + 1; seq <= submitted; seq++) {
+        Progress *p = NULL;
+        for (int i = 0; i < SUBS; i++) if (atomic_load(&progress[i].seq) == seq) p = &progress[i];
+        if (!p) continue;
+        uint32_t n = atomic_load(&p->n), at = 0;
+        static uint64_t q[PG_FIRST + PG_STEPS][2];  // (time, available)
+        memset(q, 0, sizeof q);
+        VkResult r = vkGetQueryPoolResults(g_vk.dev, p->pool, 0, PG_FIRST + n, sizeof q, q, sizeof q[0],
+                                           VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
+        bool known = r == VK_SUCCESS || r == VK_NOT_READY;
+        for (uint32_t i = 0; i < n; i++) if (q[PG_FIRST + i][1]) at = i + 1;  // steps begun
+        if (known && at && at == n) continue;  // (done: its last step is its end)
+        LOG("[gpu-stop] submission %llu (frame %llu, submitted %.0f ms ago%s): ", (unsigned long long)seq, (unsigned long long)p->frame,
+            (SDL_GetTicksNS() - p->submitted_ns) / 1e6, p->window ? ", waits for the window's image" : "");
+        if (!known) LOG("%u steps, the driver does not say how far it got (%d)\n", n, r);
+        else if (at) LOG("in step %u of %u\n", at - 1, n);
+        else LOG("%s, %u steps\n", q[PG_UPLOAD][1] && !q[PG_UPLOADED][1] ? "in its uploads" : q[PG_UPLOADED][1] ? "uploads done, not further" : "not started", n);
+        if (shown) continue;  // (the later ones wait for this one)
+        shown = true;
+        uint32_t from = known && at > 6 ? at - 6 : 0, to = known ? at + 3 : n;
+        for (uint32_t i = from; i < n && i < to; i++) progress_log(p, i, !known ? "    " : i + 1 < at ? "done" : i + 1 == at ? "HERE" : "next");
+    }
+}
 static void gp_mark(VkCommandBuffer cb, const char *fmt, ...) {
+    uint32_t step;
+    if (progress_next(&step)) {
+        va_list pa;
+        va_start(pa, fmt);
+        vsnprintf(progress[cur_sub].step[step].text, sizeof progress[0].step[0].text, fmt, pa);
+        va_end(pa);
+        progress_add(cb, step);
+    }
     if (!g_gpuprof_frame || gp_n >= GP_MAX - 1) return;
     if (!gp_qp) {
         VkQueryPoolCreateInfo qi = {.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = GP_MAX};
@@ -521,6 +651,7 @@ void vk_submit_extra(VkSemaphore wait, VkSemaphore signal, VkCommandBuffer extra
     vc_flush();
     if (s->upload_begun) {
         vk_full_barrier(s->upload);  // uploads complete before anything in the main buffer reads them
+        progress_query(s->upload, PG_UPLOADED);
         VK_CHECK(vkEndCommandBuffer(s->upload));
         cbs[n++] = (VkCommandBufferSubmitInfo){.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = s->upload};
     }
@@ -547,6 +678,7 @@ void vk_submit_extra(VkSemaphore wait, VkSemaphore signal, VkCommandBuffer extra
     {
         PROF_T0();
         dl_note("submit %llu", (unsigned long long)submit_seq + 1);
+        progress_submitted(wait != VK_NULL_HANDLE);
         VkResult sr = vkQueueSubmit2(g_vk.queue, 1, &si, VK_NULL_HANDLE);
         if (sr == VK_ERROR_DEVICE_LOST) vk_devlost_dump();
         VK_CHECK(sr);
@@ -1217,6 +1349,18 @@ static void vk_end_pass_at(int line) {
 
 static uint32_t level_extent(uint32_t v, uint32_t lv) { v >>= lv; return v ? v : 1; }
 
+static void progress_pass(VkCommandBuffer cb) {  // (gp_mark's "pass: ..." for the progress record)
+    uint32_t n;
+    if (!progress_next(&n)) return;
+    const NvnTexture *t0 = st.rt.ncolor ? st.rt.color[0] : NULL;
+    progress[cur_sub].step[n].text[0] = 0;
+    progress[cur_sub].step[n].pass.colors = (int)st.rt.ncolor;
+    progress[cur_sub].step[n].pass.w = t0 ? (int)t0->width : 0;
+    progress[cur_sub].step[n].pass.h = t0 ? (int)t0->height : 0;
+    progress[cur_sub].step[n].pass.fmt = t0 ? (int)t0->format : 0;
+    progress[cur_sub].step[n].pass.depth = st.rt.depth != NULL;
+    progress_add(cb, n);
+}
 static void begin_pass(void) {
     if (in_pass && !st.rt_dirty) return;
     vk_end_pass();
@@ -1236,7 +1380,8 @@ static void begin_pass(void) {
         dl_note("pass %d color %ux%u fmt %#x depth %p", st.rt.ncolor, t0n ? t0n->width : 0, t0n ? t0n->height : 0, t0n ? t0n->format : 0,
                 (void *)st.rt.depth);
     }
-    if (g_gpuprof_frame) {
+    if (!g_gpuprof_frame) progress_pass(cb);
+    else {
         NvnTexture *t0 = st.rt.ncolor ? st.rt.color[0] : NULL;
         gp_mark(cb, "pass: %d color %ux%u fmt %#x, depth %s", st.rt.ncolor, t0 ? t0->width : 0, t0 ? t0->height : 0,
                 t0 ? t0->format : 0, st.rt.depth ? "yes" : "no");
@@ -4231,7 +4376,7 @@ static VkDescriptorSet stage_set(Prog *p, VkDescriptorSetLayout layout, uint32_t
 }
 
 // ================================================================== compute
-typedef struct { Prog p; ShaderInfo *si; VkPipeline pipe; uint32_t local[4]; } CsProg;  // x, y, z, shared words
+typedef struct { Prog p; ShaderInfo *si; VkPipeline pipe; uint32_t local[4]; uint64_t hash; } CsProg;  // x, y, z, shared words
 
 static void build_compute(void *arg) {
     CsProg *cp = arg;
@@ -4249,6 +4394,12 @@ static void build_compute(void *arg) {
                                                 .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = m, .pName = "main",
                                                 .pSpecializationInfo = &spec},
                                       .layout = cp->p.layout};
+    // Votes, lane numbers and shuffles: 32-thread subgroups, like the Switch GPU's warps. Without this Radeon may run
+    // 64 (votes only carry the first 32 threads) and Intel 8 or 16.
+    VkPipelineShaderStageRequiredSubgroupSizeCreateInfo sg = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO, .requiredSubgroupSize = 32};
+    const char *body = strstr(cp->si->msl, "void main()");
+    if (g_vk.subgroup32 && body && (strstr(body, "subgroup") || strstr(body, "gl_Subgroup"))) ci.stage.pNext = &sg;
     VkResult r = vkCreateComputePipelines(g_vk.dev, g_vk.pcache, 1, &ci, NULL, &cp->pipe);
     atomic_fetch_add(&stat_compiles, 1); atomic_fetch_add(&vk_pipelines_built, 1);
     built_set(&cp->p.state, r == VK_SUCCESS ? 1 : 2);
@@ -4274,6 +4425,7 @@ static CsProg *compute_program(NvnProgram *np) {
     cp->si = maxwell_translate((const uint8_t *)(uintptr_t)ss->code_addr, ss->const_offset ? ss->const_offset : 0x10000, STAGE_COMPUTE, &k);
     pthread_mutex_unlock(&translate_lock);
     cp->p.vi = cp->si;
+    cp->hash = stage_hash(np, 5);
     if (!cp->si->msl) {
         LOG("[compute] translate failed: %s (code %llx)\n", cp->si->error, (unsigned long long)ss->code_addr);
         built_set(&cp->p.state, 2);
@@ -4366,8 +4518,8 @@ static void dispatch_compute(uint32_t gx, uint32_t gy, uint32_t gz) {
     vk_end_pass();
     VkCommandBuffer cb = vk_cmd();
     vk_full_barrier(cb);
-    gp_mark(cb, "dispatch %ux%ux%u (local %ux%ux%u) cs %llx gmem %d", gx, gy, gz, cp->local[0], cp->local[1], cp->local[2],
-            (unsigned long long)st.program->stages[5].code_addr, cp->si->uses_gmem);
+    gp_mark(cb, "dispatch %ux%ux%u (local %ux%ux%u) cs %llx hash %016llx gmem %d", gx, gy, gz, cp->local[0], cp->local[1], cp->local[2],
+            (unsigned long long)st.program->stages[5].code_addr, (unsigned long long)cp->hash, cp->si->uses_gmem);
     dl_note("dispatch %ux%ux%u cs %llx gmem %d", gx, gy, gz, (unsigned long long)st.program->stages[5].code_addr, cp->si->uses_gmem);
     nfeedback = 0;
     if (ct_on()) {
@@ -5277,6 +5429,7 @@ static void draw_(CmdRec *r, bool indexed) {
     oq_draw(cb, true);
     stat_draws++; vk_draws_total++;
     cum_draws++;
+    progress_draw(pr->stage_hashes[1]);
     if (g_gpuprof_frame && gp_n) {
         if (!gp_draws[gp_n - 1]) {  // first draw of the row: its fragment shader hash
             size_t l = strlen(gp_label[gp_n - 1]);
