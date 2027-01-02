@@ -263,11 +263,25 @@ static void create_device(void) {
                                             .dynamicRendering = VK_TRUE, .synchronization2 = VK_TRUE,
                                             .shaderDemoteToHelperInvocation = VK_TRUE, .shaderTerminateInvocation = VK_TRUE,
                                             .maintenance4 = VK_TRUE, .robustImageAccess = f13have.robustImageAccess,
+                                            .subgroupSizeControl = f13have.subgroupSizeControl,
                                             .pNext = g_vk.custom_border ? (void *)&cbc : g_vk.divisor ? (void *)&div : NULL};
     VkPhysicalDeviceVulkan12Features f12 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
                                             .timelineSemaphore = VK_TRUE, .shaderInt8 = VK_TRUE, .samplerMirrorClampToEdge = VK_TRUE,
                                             .uniformAndStorageBuffer8BitAccess = VK_TRUE, .storageBuffer8BitAccess = VK_TRUE,
-                                            .scalarBlockLayout = VK_TRUE, .pNext = &f13};
+                                            .scalarBlockLayout = VK_TRUE, .hostQueryReset = f12have.hostQueryReset, .pNext = &f13};
+    g_vk.query_reset = f12have.hostQueryReset;
+    {   // Maxwell's warps have 32 threads, and the game's compute shaders count on it (votes, lane numbers, shuffles).
+        // NVIDIA's subgroups do too; AMD's may have 64 and Intel's 8 or 16 unless a pipeline asks (build_compute).
+        VkPhysicalDeviceVulkan13Properties p13 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES};
+        VkPhysicalDeviceVulkan11Properties p11 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_PROPERTIES, .pNext = &p13};
+        VkPhysicalDeviceProperties2 p2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &p11};
+        vkGetPhysicalDeviceProperties2(g_vk.phys, &p2);
+        bool can = f13have.subgroupSizeControl && (p13.requiredSubgroupSizeStages & VK_SHADER_STAGE_COMPUTE_BIT) &&
+                   p13.minSubgroupSize <= 32 && p13.maxSubgroupSize >= 32;
+        g_vk.subgroup32 = can && p13.minSubgroupSize != p13.maxSubgroupSize;
+        LOG("[vk] subgroups of %u threads (%u to %u)%s\n", p11.subgroupSize, p13.minSubgroupSize, p13.maxSubgroupSize,
+            g_vk.subgroup32 ? ", 32 asked for where the game needs it" : p11.subgroupSize == 32 ? "" : ": the game's compute shaders expect 32");
+    }
     if (upscaler) {
         f12.shaderFloat16 = f12have.shaderFloat16;
         f12.bufferDeviceAddress = f12have.bufferDeviceAddress;

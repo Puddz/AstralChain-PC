@@ -80,19 +80,23 @@ CRS_REVIEWED = (
 GUARD_ORIGINAL = ('        sp(&s, "  for (uint guard = 0u; guard < 100000u; guard++) {\\n  switch (pc) {\\n");',
                   '        sp(&s, "  for (uint guard = 0; guard < 100000u; guard++) {\\n  switch (pc) {\\n");')
 GUARD_REVIEWED = tuple(
-    '        sp(&s, "%s  for (uint guard = 0u; guard < %uu; guard++) {\\n%s  switch (pc) {\\n", '
-    'c->bar_wait ? "  bool bar_wait = false;\\n" : "", '
-    'getenv("LARECOMP_SHADER_GUARD") ? (unsigned)strtoul(getenv("LARECOMP_SHADER_GUARD"), NULL, 0) : 16384u, '
-    'c->bar_wait ? "  if (subgroupAll(bar_wait)) { barrier(); bar_wait = false; }\\n  if (!bar_wait) {\\n" : "");'
+    '        if (c->bar_wait) ext_bar_begin(c, &s);\n'
+    '        sp(&s, "  for (uint guard = 0u; %sguard < %uu; guard++) {\\n  switch (pc) {\\n", c->bar_wait ? "!exit_now && " : "", '
+    'getenv("LARECOMP_SHADER_GUARD") ? (unsigned)strtoul(getenv("LARECOMP_SHADER_GUARD"), NULL, 0) : 16384u);'
     for _ in range(2))
 # Compute barriers (BAR.SYNC). Maxwell reconverges a warp at SYNC before it reaches a barrier; in the translated state
 # machine a thread that took a branch (a bounds check, say) can reach the barrier one loop iteration later than the
 # rest of its warp, and a host barrier() in a divergent warp is undefined: on NVIDIA it can release before those
 # threads have stored to shared memory, so the others read stale shared memory (Astral Chain's average brightness,
 # 72c18fb800, summed garbage for the 16 threads past its 240 values: 1e30, inf or NaN, and the exposure flickered).
-# Here a thread at a barrier parks (bar_wait, its pc set past the barrier) and does nothing more until every live
-# thread of its subgroup is parked; then they run barrier() together, converged, at the top of the loop: every live
-# thread passes there each iteration (a branch's continue would skip a check at the bottom).
+# Here a thread at a barrier parks (bar_wait, its pc set past the barrier) and leaves the state machine; the barrier()
+# itself is outside it, where every thread of the workgroup passes the same number of times, those that have ended too.
+# Vulkan asks for exactly that. Until 2027-01-02 a subgroup ran barrier() inside the loop once all its threads were
+# parked, in an iteration of its own: fine on NVIDIA, but undefined, and a GPU with smaller subgroups may wait forever
+# for a subgroup that took another path. The Intel Arc A770 of issue #64 stopped in the submission with the game's
+# first two compute shaders, both full of barriers (not proven to be the cause: no such GPU here).
+# The number of barriers a thread can pass is the number of BARs, unless one is in a loop (one shader, 72c1b9ff00):
+# then the threads agree through shared memory whether anyone still runs (maxwell_ext.h ext_bar_begin / _end).
 BAR_ORIGINAL = (
     '        (void)is_branch_target_op;',
     '        else if (c->stage == STAGE_COMPUTE) sp(&c->body, "    barrier();\\n");',
@@ -105,6 +109,8 @@ BAR_REVIEWED = (
     '            if (nx < end) label[nx] = 1;\n'
     '            any_branch = true;\n'
     '            c->bar_wait = true;\n'
+    '            c->bar_n++;\n'
+    '            c->bar_last = i;\n'
     '        }\n'
     '        (void)is_branch_target_op;',
     '        else if (c->stage == STAGE_COMPUTE) {\n'
@@ -112,10 +118,14 @@ BAR_REVIEWED = (
     '            if ((nx / 8) % 4 == 0) nx += 8;\n'
     '            sp(&c->body, "    bar_wait = true; pc = %uu; break;\\n", nx);\n'
     '        }',
-    '        sp(&s, c->bar_wait ? "    exit_now = true; break;\\n  default: exit_now = true; break;\\n  }\\n  if (exit_now) break;\\n  }\\n'
-    '  }\\n" '
-    ': "    exit_now = true; break;\\n  default: exit_now = true; break;\\n  }\\n  if (exit_now) break;\\n  }\\n");',
+    '        sp(&s, "    exit_now = true; break;\\n  default: exit_now = true; break;\\n  }\\n  if (exit_now%s) break;\\n  }\\n", '
+    'c->bar_wait ? " || bar_wait" : "");\n'
+    '        if (c->bar_wait) ext_bar_end(c, &s);',
 )
+# A branch (or a pushed SSY / PBK / PCNT target) back over a BAR: that barrier is in a loop.
+BAR_LOOP_ORIGINAL = '            if (t >= 0 && (size_t)(t / 8) < end) label[t / 8] = 1;'
+BAR_LOOP_REVIEWED = (BAR_LOOP_ORIGINAL + '\n'
+                     '            if (c->bar_wait && t >= 0 && (size_t)(t / 8) <= c->bar_last) c->bar_loop = true;')
 # Compute instructions the game needs that the translator lacks (shared memory, shared/global atomics, LEA.HI):
 # runtime/las/maxwell_ext.h, included before emit_insn (helpers) and in its opcode chain (cases).
 EXT_ORIGINAL = (
@@ -129,12 +139,16 @@ EXT_ORIGINAL = (
 EXT_REVIEWED = (
     '    uint32_t cbuf_need[18];  // highest constant vec4 index + 1 per cbuf (array size of the GLSL block)\n'
     '    bool uses_shared;        // (Astral Chain) LDS/STS/ATOMS: shared uint smem_[]\n'
-    '    bool bar_wait;           // (Astral Chain) GLSL compute with BAR: threads park at barriers (BAR_REVIEWED)\n} Ctx;',
+    '    bool bar_wait;           // (Astral Chain) GLSL compute with BAR: threads park at barriers (BAR_REVIEWED)\n'
+    '    bool bar_loop;           // (Astral Chain) ... one of them inside a loop\n'
+    '    uint32_t bar_n;          // (Astral Chain) ... how many\n'
+    '    size_t bar_last;         // (Astral Chain) ... the last one seen by the label pass\n} Ctx;',
     '#define MAXWELL_EXT_DEFS\n#include "maxwell_ext.h"\n#undef MAXWELL_EXT_DEFS\n\n'
     '// ------------------------------------------------------------------ instruction translation\n',
     '#include "maxwell_ext.h"\n'
     '    } else if (OPM(0xef40000000000000ull, 0xfff8000000000000ull) || OPM(0xef50000000000000ull, 0xfff8000000000000ull)) {  // LDL / STL',
     '    if (c->uses_shared) sp(&s, "layout(constant_id = 3) const uint smemWords = 1u; shared uint smem_[smemWords];\\n");\n'
+    '    if (c->bar_loop) sp(&s, "shared uint bar_live_[3];\\n");\n'
     '    sp(&s, "void main() {\\n");',
     '    "#extension GL_KHR_shader_subgroup_shuffle_relative : require\\n"\n'
     '    "#extension GL_KHR_shader_subgroup_vote : require\\n"\n'
@@ -201,7 +215,7 @@ def prepare_translator(reference: Path, output: Path) -> Path:
     patches += [(o, r, 1) for o, r in zip(CRS_ORIGINAL + GUARD_ORIGINAL + EXT_ORIGINAL,
                                           CRS_REVIEWED + GUARD_REVIEWED + EXT_REVIEWED)]
     patches += [(BAR_ORIGINAL[0], BAR_REVIEWED[0], 1), (BAR_ORIGINAL[1], BAR_REVIEWED[1], 1),
-                (BAR_ORIGINAL[2], BAR_REVIEWED[2], 2)]
+                (BAR_ORIGINAL[2], BAR_REVIEWED[2], 2), (BAR_LOOP_ORIGINAL, BAR_LOOP_REVIEWED, 1)]
     patches.extend(HEAP_PATCHES)
     for original, replacement, expected in patches:
         if text.count(original) != expected:

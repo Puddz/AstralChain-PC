@@ -46,6 +46,28 @@ static bool ext_compute_only(Ctx *c, const char *what, uint32_t pc) {
     fail(c, "%s outside GLSL compute at %#x", what, pc);
     return false;
 }
+
+// Compute barriers (shader_build.py BAR_REVIEWED). The state machine runs once per phase: each thread goes on until it
+// ends or parks at its next BAR, then all of the workgroup's threads, ended ones included, pass one barrier().
+static void ext_bar_begin(Ctx *c, Str *s) {
+    sp(s, "  bool bar_wait = false;\n");
+    if (!c->bar_loop) {  // (a thread passes each BAR at most once)
+        sp(s, "  for (uint phase = 0u; phase < %uu; phase++) {\n  if (phase != 0u) barrier();\n", c->bar_n + 1);
+    } else {
+        // bar_live_[phase % 3]: some thread parked in this phase. Set before the phase's barrier, read after it, and
+        // cleared one barrier after that, before the barrier that precedes its next use.
+        sp(s, "  bar_live_[0] = 0u; bar_live_[1] = 0u; bar_live_[2] = 0u;\n  barrier();\n"
+              "  for (uint phase = 0u; phase < 16384u; phase++) {\n");
+    }
+    sp(s, "  bar_wait = false;\n");
+}
+static void ext_bar_end(Ctx *c, Str *s) {
+    sp(s, "  if (!bar_wait) exit_now = true;\n");  // (ended, or the iteration cap)
+    if (c->bar_loop)
+        sp(s, "  if (bar_wait) atomicOr(bar_live_[phase %% 3u], 1u);\n  barrier();\n"
+              "  if (bar_live_[phase %% 3u] == 0u) break;\n  bar_live_[(phase + 2u) %% 3u] = 0u;\n");
+    sp(s, "  }\n");
+}
 #else
     } else if (OPM(0xef48000000000000ull, 0xfff8000000000000ull) || OPM(0xef58000000000000ull, 0xfff8000000000000ull)) {  // LDS / STS
         bool store = bits(w, 52, 1);
