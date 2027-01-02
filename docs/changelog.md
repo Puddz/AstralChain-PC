@@ -2,6 +2,18 @@
 
 Fixes marked *not yet confirmed* were tested in scripted runs, but not yet confirmed in play.
 
+**2027-01-02**
+
+- **Compute shaders on GPUs with smaller thread groups** (issue #64, *not yet confirmed on an Intel Arc*). The game
+  stopped with code 86 a few seconds after the start on an Arc A770, in the frame with its first two compute shaders.
+  Both make their threads wait for each other, and that wait was written in a way that is only dependable on GPUs that run
+  threads 32 at a time, as NVIDIA's do. In a test on a software GPU that runs 4 or 8 at a time the old brightness
+  shader gave wrong results and the new one is right. Shaders that need groups of 32 now ask for them, on Radeon too.
+  Whether this was the A770's stop is not known: there is no Intel GPU here to test on.
+- **Crash reports say what the GPU was doing.** When the game stops itself because the GPU is stuck (code 86), the log
+  now lists the last steps the GPU finished, the one it was in, and the shaders used, on lines starting with
+  `[gpu-stop]`. They are part of the launcher's report. No measurable cost; `AC_GPU_PROGRESS=0` turns it off.
+
 **2026-12-30**
 
 - **Lower CPU cost in busy scenes** (issue #63, *not yet confirmed in play*). The renderer reuses shader

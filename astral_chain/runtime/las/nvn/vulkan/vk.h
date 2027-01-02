@@ -38,6 +38,8 @@ typedef struct {
     bool occ_precise;  // occlusionQueryPrecise: samples-passed counters count samples, not just visible / not (exec.c oq_*)
     bool depth_clamp;  // depthClamp feature: game pipelines clamp depth instead of clipping it (exec.c game_depth_clamp)
     bool gpl;  // VK_EXT_graphics_pipeline_library with fast linking (exec.c: shader libraries)
+    bool subgroup32;  // compute pipelines may ask for 32-thread subgroups, and need to (exec.c build_compute)
+    bool query_reset;  // hostQueryReset (exec.c: GPU progress record)
     bool hdr_metadata;  // VK_EXT_hdr_metadata (hdr.c vk_hdr_metadata)
     // window
     VkSurfaceKHR surface;
